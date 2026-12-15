@@ -1,0 +1,936 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import { decodeStrataFrame, FrameType, PathSlot, STRATA_HEADER_SIZE } from './src/protocol/wire.ts';
+import { tryReconstructMissingShard } from './src/protocol/fec.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const MAX_SESSIONS = 64;
+const SESSION_TTL_MS = 15 * 60 * 1000;
+const MAX_TRANSFER_BYTES = 12 * 1024 * 1024; // 12 MB safety cap per bonded transfer
+const MAX_CHUNKS_PER_STREAM = 1200;
+
+interface FecBlockState {
+  k: number;
+  baseSeq: number;
+  dataShards: Map<number, { originalLen: number; data: Uint8Array }>;
+  parity: Uint8Array | null;
+  reconstructed: boolean;
+}
+
+interface StreamAssembler {
+  streamId: number;
+  kind: 'file' | 'audio' | 'datagram';
+  fileName: string;
+  mimeType: string;
+  expectedChunks: number;
+  expectedBytes: number;
+  clientSha256: string;
+  createdAt: number;
+  chunks: Map<number, Uint8Array>;
+  fecBlocks: Map<number, FecBlockState>;
+  framesReceived: number;
+  duplicatesIgnored: number;
+  fecRecoveredShards: number;
+  pathDistribution: Record<number, number>;
+  finalizedBuffer: Buffer | null;
+  serverSha256: string | null;
+  verified: boolean | null;
+}
+
+interface ObservedIpRecord {
+  ip: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  lastPathSlot: number;
+  frames: number;
+}
+
+interface PathServerStats {
+  framesReceived: number;
+  bytesReceived: number;
+  crcErrors: number;
+  lastSeenAt: number;
+  wsConnected: boolean;
+}
+
+interface BondedDatagramEvent {
+  seq: number;
+  streamId: number;
+  pathSlot: number;
+  bytes: number;
+  text: string;
+  recoveredByFec: boolean;
+  clientIp: string;
+  receivedAt: number;
+}
+
+interface BondingSession {
+  cid: string;
+  token: string;
+  createdAt: number;
+  lastActivityAt: number;
+  observedIps: Map<string, ObservedIpRecord>;
+  pathStats: Record<number, PathServerStats>;
+  streams: Map<number, StreamAssembler>;
+  datagrams: BondedDatagramEvent[];
+  sockets: Map<number, Set<WebSocket>>;
+  totalFrames: number;
+  totalBytes: number;
+  totalFecRecovered: number;
+  totalDuplicatesDeduped: number;
+  totalReplaysRejected: number;
+  seenFrameKeys: Set<string>;
+}
+
+const sessions = new Map<string, BondingSession>();
+
+function getClientIp(req: http.IncomingMessage): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim().length > 0) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  const remote = req.socket?.remoteAddress || 'unknown';
+  return remote.replace(/^::ffff:/, '').slice(0, 64);
+}
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeFileName(name: string): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+  return cleaned || 'strata-reconstructed.bin';
+}
+
+function pruneIdleSessions() {
+  const now = Date.now();
+  for (const [cid, s] of sessions.entries()) {
+    if (now - s.lastActivityAt > SESSION_TTL_MS) {
+      for (const set of s.sockets.values()) {
+        for (const ws of set) {
+          try {
+            ws.close(1000, 'Session expired');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      sessions.delete(cid);
+    }
+  }
+  if (sessions.size >= MAX_SESSIONS) {
+    let oldestCid: string | null = null;
+    let oldestTime = Infinity;
+    for (const [cid, s] of sessions.entries()) {
+      if (s.lastActivityAt < oldestTime) {
+        oldestTime = s.lastActivityAt;
+        oldestCid = cid;
+      }
+    }
+    if (oldestCid) sessions.delete(oldestCid);
+  }
+}
+
+function createSession(initialIp: string): BondingSession {
+  pruneIdleSessions();
+  const cid = crypto.randomBytes(8).toString('hex');
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+
+  const observedIps = new Map<string, ObservedIpRecord>();
+  observedIps.set(initialIp, {
+    ip: initialIp,
+    firstSeenAt: now,
+    lastSeenAt: now,
+    lastPathSlot: PathSlot.HTTP_FETCH,
+    frames: 0,
+  });
+
+  const session: BondingSession = {
+    cid,
+    token,
+    createdAt: now,
+    lastActivityAt: now,
+    observedIps,
+    pathStats: {
+      [PathSlot.WS_PRIMARY]: { framesReceived: 0, bytesReceived: 0, crcErrors: 0, lastSeenAt: 0, wsConnected: false },
+      [PathSlot.HTTP_FETCH]: { framesReceived: 0, bytesReceived: 0, crcErrors: 0, lastSeenAt: now, wsConnected: false },
+      [PathSlot.WS_SECONDARY]: { framesReceived: 0, bytesReceived: 0, crcErrors: 0, lastSeenAt: 0, wsConnected: false },
+    },
+    streams: new Map(),
+    datagrams: [],
+    sockets: new Map([
+      [PathSlot.WS_PRIMARY, new Set()],
+      [PathSlot.WS_SECONDARY, new Set()],
+    ]),
+    totalFrames: 0,
+    totalBytes: 0,
+    totalFecRecovered: 0,
+    totalDuplicatesDeduped: 0,
+    totalReplaysRejected: 0,
+    seenFrameKeys: new Set(),
+  };
+
+  sessions.set(cid, session);
+  return session;
+}
+
+function authenticateRequest(req: express.Request): BondingSession | null {
+  const cid = String(req.headers['x-strata-cid'] || '').toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(cid)) return null;
+  const session = sessions.get(cid);
+  if (!session) return null;
+
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearer || !safeTokenEquals(bearer, session.token)) return null;
+
+  session.lastActivityAt = Date.now();
+  return session;
+}
+
+function recordIpObservation(session: BondingSession, ip: string, pathSlot: number) {
+  const now = Date.now();
+  const existing = session.observedIps.get(ip);
+  if (existing) {
+    existing.lastSeenAt = now;
+    existing.lastPathSlot = pathSlot;
+    existing.frames += 1;
+  } else {
+    session.observedIps.set(ip, {
+      ip,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      lastPathSlot: pathSlot,
+      frames: 1,
+    });
+  }
+}
+
+function getOrCreateStream(session: BondingSession, streamId: number): StreamAssembler {
+  let stream = session.streams.get(streamId);
+  if (!stream) {
+    if (session.streams.size >= 16) {
+      const oldestKey = session.streams.keys().next().value;
+      if (oldestKey !== undefined) session.streams.delete(oldestKey);
+    }
+    stream = {
+      streamId,
+      kind: streamId === 1 ? 'datagram' : 'file',
+      fileName: `stream-${streamId}.bin`,
+      mimeType: 'application/octet-stream',
+      expectedChunks: 0,
+      expectedBytes: 0,
+      clientSha256: '',
+      createdAt: Date.now(),
+      chunks: new Map(),
+      fecBlocks: new Map(),
+      framesReceived: 0,
+      duplicatesIgnored: 0,
+      fecRecoveredShards: 0,
+      pathDistribution: { 0: 0, 1: 0, 2: 0 },
+      finalizedBuffer: null,
+      serverSha256: null,
+      verified: null,
+    };
+    session.streams.set(streamId, stream);
+  }
+  return stream;
+}
+
+interface IngestResult {
+  ok: boolean;
+  error?: string;
+  cid?: string;
+  streamId?: number;
+  globalSeq?: number;
+  pathSlot?: number;
+  duplicate?: boolean;
+  replayed?: boolean;
+  fecRecoveredSeq?: number | null;
+  clientIp?: string;
+  serverTimeMs?: number;
+}
+
+function broadcastJsonToSessionSockets(session: BondingSession, payload: unknown) {
+  const encoded = JSON.stringify(payload);
+  for (const set of session.sockets.values()) {
+    for (const ws of set) {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(encoded);
+        } catch {
+          // ignore closed socket race
+        }
+      }
+    }
+  }
+}
+
+function ingestBinaryFrame(
+  session: BondingSession,
+  raw: Uint8Array,
+  overridePathSlot: number | null,
+  clientIp: string
+): IngestResult {
+  if (raw.byteLength < STRATA_HEADER_SIZE) {
+    return { ok: false, error: 'Frame shorter than 36-byte STRATA header' };
+  }
+
+  const decoded = decodeStrataFrame(raw);
+  if (!decoded) {
+    return { ok: false, error: 'Invalid STRATA magic header' };
+  }
+
+  const { frame, crcValid } = decoded;
+  const pathSlot = overridePathSlot !== null ? overridePathSlot : frame.pathSlot;
+  const pStats = session.pathStats[pathSlot] ?? session.pathStats[PathSlot.HTTP_FETCH];
+
+  if (!crcValid) {
+    pStats.crcErrors += 1;
+    return { ok: false, error: 'CRC-32 integrity check failed' };
+  }
+
+  if (frame.cidHex !== session.cid) {
+    return { ok: false, error: 'Connection ID mismatch' };
+  }
+
+  const now = Date.now();
+  session.lastActivityAt = now;
+  session.totalFrames += 1;
+  session.totalBytes += raw.byteLength;
+  pStats.framesReceived += 1;
+  pStats.bytesReceived += raw.byteLength;
+  pStats.lastSeenAt = now;
+
+  recordIpObservation(session, clientIp, pathSlot);
+
+  // Real anti-replay check: reject identical (streamId, globalSeq, type, pathSlot) replays
+  // while permitting legitimate cross-path MIRROR_DUP frames arriving on a different pathSlot.
+  const replayKey = `${frame.streamId}:${frame.globalSeq}:${frame.type}:${pathSlot}`;
+  if (session.seenFrameKeys.has(replayKey)) {
+    session.totalReplaysRejected += 1;
+    return {
+      ok: false,
+      replayed: true,
+      error: `Replay rejected for stream ${frame.streamId} seq #${frame.globalSeq} on path ${pathSlot}`,
+      cid: session.cid,
+      streamId: frame.streamId,
+      globalSeq: frame.globalSeq,
+      pathSlot,
+      clientIp,
+      serverTimeMs: now,
+    };
+  }
+  if (session.seenFrameKeys.size > 12000) {
+    const firstKey = session.seenFrameKeys.values().next().value;
+    if (firstKey !== undefined) session.seenFrameKeys.delete(firstKey);
+  }
+  session.seenFrameKeys.add(replayKey);
+
+  if (frame.type === FrameType.PROBE) {
+    return {
+      ok: true,
+      cid: session.cid,
+      streamId: frame.streamId,
+      globalSeq: frame.globalSeq,
+      pathSlot,
+      duplicate: false,
+      fecRecoveredSeq: null,
+      clientIp,
+      serverTimeMs: now,
+    };
+  }
+
+  const stream = getOrCreateStream(session, frame.streamId);
+  stream.framesReceived += 1;
+  stream.pathDistribution[pathSlot] = (stream.pathDistribution[pathSlot] || 0) + 1;
+
+  let duplicate = false;
+  let fecRecoveredSeq: number | null = null;
+
+  if (frame.type === FrameType.DATA || frame.type === FrameType.MIRROR_DUP) {
+    if (stream.chunks.size >= MAX_CHUNKS_PER_STREAM && !stream.chunks.has(frame.globalSeq)) {
+      return { ok: false, error: 'Stream chunk limit exceeded' };
+    }
+
+    if (stream.chunks.has(frame.globalSeq)) {
+      duplicate = true;
+      stream.duplicatesIgnored += 1;
+      session.totalDuplicatesDeduped += 1;
+    } else {
+      const exactBytes = frame.payload.slice(0, frame.originalLen);
+      stream.chunks.set(frame.globalSeq, exactBytes);
+
+      if (stream.kind === 'datagram') {
+        const text = Buffer.from(exactBytes).toString('utf8').slice(0, 512);
+        const ev: BondedDatagramEvent = {
+          seq: frame.globalSeq,
+          streamId: frame.streamId,
+          pathSlot,
+          bytes: exactBytes.byteLength,
+          text,
+          recoveredByFec: false,
+          clientIp,
+          receivedAt: now,
+        };
+        session.datagrams.unshift(ev);
+        if (session.datagrams.length > 40) session.datagrams.pop();
+        broadcastJsonToSessionSockets(session, { kind: 'datagram', event: ev });
+      }
+    }
+
+    if (frame.fecK >= 2 && frame.fecK <= 16 && frame.shardIndex < frame.fecK) {
+      let block = stream.fecBlocks.get(frame.blockId);
+      if (!block) {
+        block = {
+          k: frame.fecK,
+          baseSeq: frame.globalSeq - frame.shardIndex,
+          dataShards: new Map(),
+          parity: null,
+          reconstructed: false,
+        };
+        stream.fecBlocks.set(frame.blockId, block);
+      }
+      if (!block.dataShards.has(frame.shardIndex)) {
+        block.dataShards.set(frame.shardIndex, {
+          originalLen: frame.originalLen,
+          data: frame.payload.slice(0, frame.originalLen),
+        });
+      }
+      fecRecoveredSeq = attemptBlockRecovery(session, stream, block, pathSlot, clientIp, now);
+    }
+  } else if (frame.type === FrameType.FEC_PARITY) {
+    if (frame.fecK >= 2 && frame.fecK <= 16) {
+      let block = stream.fecBlocks.get(frame.blockId);
+      if (!block) {
+        block = {
+          k: frame.fecK,
+          baseSeq: frame.globalSeq,
+          dataShards: new Map(),
+          parity: null,
+          reconstructed: false,
+        };
+        stream.fecBlocks.set(frame.blockId, block);
+      }
+      block.parity = frame.payload;
+      fecRecoveredSeq = attemptBlockRecovery(session, stream, block, pathSlot, clientIp, now);
+    }
+  }
+
+  return {
+    ok: true,
+    cid: session.cid,
+    streamId: frame.streamId,
+    globalSeq: frame.globalSeq,
+    pathSlot,
+    duplicate,
+    fecRecoveredSeq,
+    clientIp,
+    serverTimeMs: now,
+  };
+}
+
+function attemptBlockRecovery(
+  session: BondingSession,
+  stream: StreamAssembler,
+  block: FecBlockState,
+  pathSlot: number,
+  clientIp: string,
+  now: number
+): number | null {
+  if (block.reconstructed) return null;
+  const recovered = tryReconstructMissingShard(block.k, block.dataShards, block.parity);
+  if (!recovered) return null;
+
+  const missingSeq = block.baseSeq + recovered.shardIndex;
+  block.reconstructed = true;
+  block.dataShards.set(recovered.shardIndex, {
+    originalLen: recovered.data.byteLength,
+    data: recovered.data,
+  });
+
+  if (!stream.chunks.has(missingSeq)) {
+    stream.chunks.set(missingSeq, recovered.data);
+    stream.fecRecoveredShards += 1;
+    session.totalFecRecovered += 1;
+
+    if (stream.kind === 'datagram') {
+      const text = Buffer.from(recovered.data).toString('utf8').slice(0, 512);
+      const ev: BondedDatagramEvent = {
+        seq: missingSeq,
+        streamId: stream.streamId,
+        pathSlot,
+        bytes: recovered.data.byteLength,
+        text,
+        recoveredByFec: true,
+        clientIp,
+        receivedAt: now,
+      };
+      session.datagrams.unshift(ev);
+      if (session.datagrams.length > 40) session.datagrams.pop();
+      broadcastJsonToSessionSockets(session, { kind: 'datagram', event: ev });
+    }
+    return missingSeq;
+  }
+  return null;
+}
+
+function serializeSessionState(session: BondingSession) {
+  return {
+    cid: session.cid,
+    createdAt: session.createdAt,
+    lastActivityAt: session.lastActivityAt,
+    totalFrames: session.totalFrames,
+    totalBytes: session.totalBytes,
+    totalFecRecovered: session.totalFecRecovered,
+    totalDuplicatesDeduped: session.totalDuplicatesDeduped,
+    totalReplaysRejected: session.totalReplaysRejected,
+    observedIps: Array.from(session.observedIps.values()),
+    pathStats: session.pathStats,
+    datagrams: session.datagrams.slice(0, 25),
+    streams: Array.from(session.streams.values())
+      .filter((s) => s.kind !== 'datagram')
+      .map((s) => ({
+        streamId: s.streamId,
+        kind: s.kind,
+        fileName: s.fileName,
+        mimeType: s.mimeType,
+        expectedChunks: s.expectedChunks,
+        expectedBytes: s.expectedBytes,
+        chunksReceived: s.chunks.size,
+        framesReceived: s.framesReceived,
+        duplicatesIgnored: s.duplicatesIgnored,
+        fecRecoveredShards: s.fecRecoveredShards,
+        pathDistribution: s.pathDistribution,
+        clientSha256: s.clientSha256,
+        serverSha256: s.serverSha256,
+        verified: s.verified,
+        downloadReady: s.finalizedBuffer !== null,
+      })),
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (url.pathname !== '/ws/strata') {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+    const clientIp = getClientIp(req);
+    let boundSession: BondingSession | null = null;
+    let boundPathSlot: number = PathSlot.WS_PRIMARY;
+
+    const authTimeout = setTimeout(() => {
+      if (!boundSession && ws.readyState === WebSocket.OPEN) {
+        ws.close(4001, 'Auth timeout');
+      }
+    }, 5000);
+
+    ws.on('message', (data, isBinary) => {
+      if (!boundSession) {
+        if (isBinary) {
+          ws.close(4001, 'Authenticate first');
+          return;
+        }
+        try {
+          const msg = JSON.parse(data.toString('utf8'));
+          const cid = String(msg?.cid || '').toLowerCase();
+          const token = String(msg?.token || '');
+          const pathSlot = Number(msg?.pathSlot);
+          if (
+            msg?.kind !== 'auth' ||
+            !/^[0-9a-f]{16}$/.test(cid) ||
+            (pathSlot !== PathSlot.WS_PRIMARY && pathSlot !== PathSlot.WS_SECONDARY)
+          ) {
+            ws.close(4000, 'Invalid auth payload');
+            return;
+          }
+          const session = sessions.get(cid);
+          if (!session || !safeTokenEquals(token, session.token)) {
+            ws.close(4003, 'Unauthorized');
+            return;
+          }
+
+          clearTimeout(authTimeout);
+          boundSession = session;
+          boundPathSlot = pathSlot;
+          const slotSet = session.sockets.get(pathSlot) ?? new Set<WebSocket>();
+          slotSet.add(ws);
+          session.sockets.set(pathSlot, slotSet);
+          session.pathStats[pathSlot].wsConnected = true;
+          session.pathStats[pathSlot].lastSeenAt = Date.now();
+          recordIpObservation(session, clientIp, pathSlot);
+
+          ws.send(
+            JSON.stringify({
+              kind: 'connected',
+              cid: session.cid,
+              pathSlot,
+              clientIp,
+              serverTimeMs: Date.now(),
+            })
+          );
+        } catch {
+          ws.close(4000, 'Malformed auth frame');
+        }
+        return;
+      }
+
+      if (!isBinary) return;
+      const buf = Buffer.isBuffer(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data as ArrayBuffer);
+
+      const res = ingestBinaryFrame(boundSession, buf, boundPathSlot, clientIp);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ kind: 'ack', ...res }));
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(authTimeout);
+      if (boundSession) {
+        const slotSet = boundSession.sockets.get(boundPathSlot);
+        slotSet?.delete(ws);
+        boundSession.pathStats[boundPathSlot].wsConnected = (slotSet?.size ?? 0) > 0;
+      }
+    });
+  });
+
+  const jsonParser = express.json({ limit: '64kb' });
+  const rawBinaryParser = express.raw({ type: 'application/octet-stream', limit: '128kb' });
+
+  app.post('/api/strata/session', jsonParser, (req, res) => {
+    const clientIp = getClientIp(req);
+    const session = createSession(clientIp);
+    res.json({ cid: session.cid, token: session.token, clientIp, serverTimeMs: Date.now() });
+  });
+
+  app.post('/api/strata/session/join', jsonParser, (req, res) => {
+    const cid = String(req.body?.cid || '').trim().toLowerCase();
+    const token = String(req.body?.token || '').trim();
+    if (!/^[0-9a-f]{16}$/.test(cid) || !token) {
+      res.status(400).json({ error: 'Valid 16-hex CID and token required' });
+      return;
+    }
+    const session = sessions.get(cid);
+    if (!session || !safeTokenEquals(token, session.token)) {
+      res.status(401).json({ error: 'Invalid session credentials' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    recordIpObservation(session, clientIp, PathSlot.HTTP_FETCH);
+    res.json({ cid: session.cid, clientIp, state: serializeSessionState(session) });
+  });
+
+  app.get('/api/strata/probe/:pathSlot', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const pathSlot = Number(req.params.pathSlot);
+    if (![0, 1, 2].includes(pathSlot)) {
+      res.status(400).json({ error: 'Invalid path slot' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    recordIpObservation(session, clientIp, pathSlot);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ ok: true, pathSlot, clientIp, serverTimeMs: Date.now() });
+  });
+
+  app.post('/api/strata/ingest/:pathSlot', rawBinaryParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const pathSlot = Number(req.params.pathSlot);
+    if (![0, 1, 2].includes(pathSlot)) {
+      res.status(400).json({ error: 'Invalid path slot' });
+      return;
+    }
+    if (!Buffer.isBuffer(req.body)) {
+      res.status(400).json({ error: 'Expected application/octet-stream binary STRATA frame' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    const bytes = new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength);
+    const result = ingestBinaryFrame(session, bytes, pathSlot, clientIp);
+    if (!result.ok) {
+      res.status(result.replayed ? 409 : 400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/strata/stream/init', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const streamId = Number(req.body?.streamId);
+    const expectedChunks = Number(req.body?.expectedChunks);
+    const expectedBytes = Number(req.body?.expectedBytes);
+    const kind = req.body?.kind === 'audio' ? 'audio' : 'file';
+    const fileName = sanitizeFileName(String(req.body?.fileName || 'payload.bin'));
+    const mimeType = String(req.body?.mimeType || 'application/octet-stream').slice(0, 80);
+    const clientSha256 = String(req.body?.clientSha256 || '').toLowerCase();
+
+    if (
+      !Number.isInteger(streamId) ||
+      streamId < 2 ||
+      !Number.isInteger(expectedChunks) ||
+      expectedChunks < 1 ||
+      expectedChunks > MAX_CHUNKS_PER_STREAM ||
+      !Number.isFinite(expectedBytes) ||
+      expectedBytes < 1 ||
+      expectedBytes > MAX_TRANSFER_BYTES
+    ) {
+      res.status(400).json({ error: 'Invalid stream metadata or exceeds 12 MB cap' });
+      return;
+    }
+
+    const stream = getOrCreateStream(session, streamId);
+    stream.kind = kind;
+    stream.fileName = fileName;
+    stream.mimeType = mimeType;
+    stream.expectedChunks = expectedChunks;
+    stream.expectedBytes = expectedBytes;
+    stream.clientSha256 = /^[0-9a-f]{64}$/.test(clientSha256) ? clientSha256 : '';
+    stream.chunks.clear();
+    stream.fecBlocks.clear();
+    stream.finalizedBuffer = null;
+    stream.serverSha256 = null;
+    stream.verified = null;
+
+    res.json({ ok: true, streamId, fileName, expectedChunks, expectedBytes });
+  });
+
+  app.post('/api/strata/stream/:streamId/finalize', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const streamId = Number(req.params.streamId);
+    const stream = session.streams.get(streamId);
+    if (!stream) {
+      res.status(404).json({ error: 'Stream not found' });
+      return;
+    }
+
+    const missingSeqs: number[] = [];
+    const orderedBuffers: Buffer[] = [];
+    for (let seq = 0; seq < stream.expectedChunks; seq++) {
+      const chunk = stream.chunks.get(seq);
+      if (!chunk) {
+        missingSeqs.push(seq);
+      } else {
+        orderedBuffers.push(Buffer.from(chunk));
+      }
+    }
+
+    if (missingSeqs.length > 0) {
+      stream.verified = false;
+      res.json({
+        ok: false,
+        verified: false,
+        streamId,
+        fileName: stream.fileName,
+        chunksReceived: stream.chunks.size,
+        expectedChunks: stream.expectedChunks,
+        fecRecoveredShards: stream.fecRecoveredShards,
+        duplicatesIgnored: stream.duplicatesIgnored,
+        missingSeqs: missingSeqs.slice(0, 32),
+        pathDistribution: stream.pathDistribution,
+      });
+      return;
+    }
+
+    const combined = Buffer.concat(orderedBuffers);
+    const serverSha256 = crypto.createHash('sha256').update(combined).digest('hex');
+    const verified = stream.clientSha256 ? serverSha256 === stream.clientSha256 : true;
+
+    stream.finalizedBuffer = combined;
+    stream.serverSha256 = serverSha256;
+    stream.verified = verified;
+
+    res.json({
+      ok: true,
+      verified,
+      streamId,
+      fileName: stream.fileName,
+      totalBytes: combined.byteLength,
+      chunksReceived: stream.chunks.size,
+      expectedChunks: stream.expectedChunks,
+      fecRecoveredShards: stream.fecRecoveredShards,
+      duplicatesIgnored: stream.duplicatesIgnored,
+      clientSha256: stream.clientSha256,
+      serverSha256,
+      pathDistribution: stream.pathDistribution,
+    });
+  });
+
+  app.get('/api/strata/stream/:streamId/download', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const streamId = Number(req.params.streamId);
+    const stream = session.streams.get(streamId);
+    if (!stream || !stream.finalizedBuffer) {
+      res.status(404).json({ error: 'Reconstructed file not ready' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${sanitizeFileName(stream.fileName)}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(stream.finalizedBuffer);
+  });
+
+  app.get('/api/strata/session/state', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(serializeSessionState(session));
+  });
+
+  app.get('/api/strata/introspect', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+
+    const mem = process.memoryUsage();
+    const rawIfaces = os.networkInterfaces();
+    const networkInterfaces: Array<{ name: string; family: string; internal: boolean }> = [];
+    for (const [name, entries] of Object.entries(rawIfaces)) {
+      if (!entries) continue;
+      for (const entry of entries) {
+        networkInterfaces.push({
+          name,
+          family: String(entry.family),
+          internal: Boolean(entry.internal),
+        });
+      }
+    }
+
+    let totalOpenWsSockets = 0;
+    for (const s of sessions.values()) {
+      for (const set of s.sockets.values()) {
+        for (const ws of set) {
+          if (ws.readyState === WebSocket.OPEN) totalOpenWsSockets += 1;
+        }
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      uptimeSec: Math.round(process.uptime()),
+      memoryRssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      activeSessions: sessions.size,
+      maxSessions: MAX_SESSIONS,
+      sessionTtlMinutes: Math.round(SESSION_TTL_MS / 60000),
+      maxTransferBytes: MAX_TRANSFER_BYTES,
+      maxChunksPerStream: MAX_CHUNKS_PER_STREAM,
+      wireHeaderBytes: STRATA_HEADER_SIZE,
+      wireVersion: 1,
+      totalOpenWsSockets,
+      networkInterfaces,
+      registeredTransports: [
+        'WebSocket Binary /ws/strata (Path 0 & Path 2)',
+        'HTTP Binary Ingest /api/strata/ingest/:pathSlot (Path 1)',
+        'Timing Probe /api/strata/probe/:pathSlot',
+      ],
+      limitations: [
+        {
+          id: 'single-erasure-xor',
+          scope: 'FEC Codec (src/protocol/fec.ts)',
+          constraint: 'Systematic XOR parity recovers at most 1 lost shard per k-shard block.',
+          impact: 'If 2+ shards vanish inside the same block, finalization reports missing sequences.',
+          mitigation: 'Lower k (e.g. k=2) or switch to Mirror 2x on unstable paths; upgrade to GF(2^8) Reed-Solomon for multi-erasure bursts.',
+        },
+        {
+          id: 'http-ws-ingress-only',
+          scope: 'Concentrator Runtime (server.ts)',
+          constraint: 'HTTP/1.1+H2 and WebSocket ingress over port 3000; raw UDP/QUIC socket port is not exposed through Cloud HTTP ingress.',
+          impact: 'Browser subflows use TCP-backed WebSockets and Fetch rather than kernel UDP datagrams.',
+          mitigation: 'Deploy the companion Rust UDP/QUIC concentrator on a public UDP port for zero-HoL native mobile tunnels.',
+        },
+        {
+          id: 'volatile-ram-buffer',
+          scope: 'Session & Reassembly Store (server.ts)',
+          constraint: `In-memory session store capped at ${MAX_SESSIONS} sessions, ${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024))} MB per stream, and ${Math.round(SESSION_TTL_MS / 60000)}m idle TTL.`,
+          impact: 'Server restart clears active CID buffers and reassembled files.',
+          mitigation: 'Bounded RAM protects server stability; pair with object storage or stateless edge relays for multi-gigabyte streams.',
+        },
+      ],
+    });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Strata Edge Bonding Concentrator listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Strata Edge Bonding Concentrator:', err);
+  process.exit(1);
+});

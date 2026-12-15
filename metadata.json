@@ -1,0 +1,6 @@
+{
+  "name": "SemantLink",
+  "description": "Semantic and AI-native wireless compression workbench that transmits compact mathematical meaning and deltas over constrained radio spectrum and reconstructs crisp visual and audio feeds.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
