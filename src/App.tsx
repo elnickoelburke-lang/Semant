@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import type { BenchmarkRun, RFChannelConfig } from './types/codec';
+import { QrCode, Radio, Square } from 'lucide-react';
+import type { BenchmarkRun, CodecEngineMode, RFChannelConfig, SafetyLayerProof } from './types/codec';
 import type {
   StrataBridgeMode,
   StrataBridgeStatus,
@@ -12,14 +13,54 @@ import { AudioCodecLab } from './components/AudioCodecLab';
 import { SpectrumLab } from './components/SpectrumLab';
 import { BenchmarkLog } from './components/BenchmarkLog';
 import { StrataTransportPanel } from './components/StrataTransportPanel';
+import { LiveReceiverPanel } from './components/LiveReceiverPanel';
+import { PairingQrModal } from './components/PairingQrModal';
+import {
+  apiUrl,
+  getSavedRelayUrl,
+  isNativeAppRuntime,
+  saveRelayUrl,
+} from './lib/apiBase';
+import {
+  getNativeRadioBondStatus,
+  isNativeBondPluginAvailable,
+  nativeDualRadioPost,
+  type NativeRadioBondStatus,
+} from './lib/nativeBondBridge';
 
-type ActiveSection = 'visual' | 'audio' | 'strata' | 'spectrum' | 'benchmarks';
+type ActiveSection = 'visual' | 'audio' | 'strata' | 'receiver' | 'spectrum' | 'benchmarks';
 
 const STORAGE_KEY = 'semantlink_benchmarks_v1';
 
+function readInitialReceiverDeepLink(): { openReceiver: boolean; cid: string; relay: string } {
+  if (typeof window === 'undefined') return { openReceiver: false, cid: '', relay: '' };
+  const params = new URLSearchParams(window.location.search);
+  const relayParam = params.get('relay')?.trim() ?? '';
+  if (relayParam) {
+    saveRelayUrl(relayParam);
+  }
+  return {
+    openReceiver: params.get('view') === 'receiver',
+    cid: params.get('cid')?.trim() ?? '',
+    relay: relayParam,
+  };
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveSection>('visual');
+  const [initialDeepLink] = useState(readInitialReceiverDeepLink);
+  const [activeTab, setActiveTab] = useState<ActiveSection>(() =>
+    initialDeepLink.openReceiver ? 'receiver' : 'visual'
+  );
+  const [engineMode, setEngineMode] = useState<CodecEngineMode>('offline-edge');
   const [triggerNonce, setTriggerNonce] = useState<number>(0);
+  const [goLiveNonce, setGoLiveNonce] = useState<number>(0);
+  const [stopLiveNonce, setStopLiveNonce] = useState<number>(0);
+  const [isFieldLive, setIsFieldLive] = useState<boolean>(false);
+  const [liveBroadcastStats, setLiveBroadcastStats] = useState<{
+    framesSent: number;
+    liveKbps: number;
+  }>({ framesSent: 0, liveKbps: 0 });
+  const [qrModalOpen, setQrModalOpen] = useState<boolean>(false);
 
   const [rfConfig, setRfConfig] = useState<RFChannelConfig>({
     bandwidthKbps: 128,
@@ -40,6 +81,15 @@ export default function App() {
   });
 
   const [strataStatus, setStrataStatus] = useState<StrataBridgeStatus | null>(null);
+  const [relayBaseUrl, setRelayBaseUrl] = useState<string>(() => getSavedRelayUrl());
+  const [isNativeApp] = useState<boolean>(() => isNativeAppRuntime());
+  const [nativeRadioStatus, setNativeRadioStatus] = useState<NativeRadioBondStatus>({
+    available: false,
+    wifiAvailable: false,
+    cellularAvailable: false,
+    bondedActive: false,
+    activeRadioCount: 0,
+  });
   const [autoTransmitStrata, setAutoTransmitStrata] = useState<boolean>(true);
   const [adaptiveQuantSync, setAdaptiveQuantSync] = useState<boolean>(true);
   const [dispatchPolicy, setDispatchPolicy] = useState<StrataDispatchPolicy>('mirror');
@@ -67,21 +117,71 @@ export default function App() {
     }
   }, [benchmarks]);
 
-  const refreshStrataStatus = useCallback(async () => {
-    try {
-      const res = await fetch('/api/strata-bridge/status');
-      if (res.ok) {
-        const data = (await res.json()) as StrataBridgeStatus;
-        setStrataStatus(data);
+  const refreshStrataStatus = useCallback(
+    async (overrideBase?: string) => {
+      const effectiveBase = overrideBase !== undefined ? overrideBase : relayBaseUrl;
+      if (isNativeApp && !effectiveBase) {
+        setStrataStatus(null);
+        return;
       }
-    } catch {
-      // Ignore transient poll errors
-    }
-  }, []);
+      try {
+        const res = await fetch(apiUrl('/api/strata-bridge/status', effectiveBase));
+        if (res.ok) {
+          const data = (await res.json()) as StrataBridgeStatus;
+          setStrataStatus(data);
+        }
+      } catch {
+        // Ignore transient poll errors when offline
+      }
+    },
+    [isNativeApp, relayBaseUrl]
+  );
+
+  const handleChangeRelayBaseUrl = useCallback(
+    async (rawUrl: string) => {
+      const saved = saveRelayUrl(rawUrl);
+      setRelayBaseUrl(saved);
+      setStrataError(null);
+      await refreshStrataStatus(saved);
+    },
+    [refreshStrataStatus]
+  );
 
   useEffect(() => {
-    refreshStrataStatus();
+    void refreshStrataStatus();
+    const timer = window.setInterval(() => {
+      void refreshStrataStatus();
+    }, 12000);
+    const handleOnline = () => {
+      void refreshStrataStatus();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', handleOnline);
+    };
   }, [refreshStrataStatus]);
+
+  // Monitor native Android Wi-Fi + Cellular radio interfaces when running inside the APK
+  useEffect(() => {
+    if (!isNativeApp || !isNativeBondPluginAvailable()) return;
+    let active = true;
+    const poll = async () => {
+      const st = await getNativeRadioBondStatus();
+      if (active) {
+        setNativeRadioStatus((prev) => ({
+          ...prev,
+          ...st,
+        }));
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 4000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isNativeApp]);
 
   // Adaptive quantization sync: when Strata Brain degrades (<=1 path), drop coordinate bits automatically
   useEffect(() => {
@@ -94,10 +194,14 @@ export default function App() {
 
   const handleStrataConnect = useCallback(
     async (options: { mode: StrataBridgeMode; strataUrl?: string; cid?: string; token?: string }) => {
+      if (isNativeApp && !relayBaseUrl) {
+        setStrataError('Set a SemantLink Relay Server URL first to connect Strata from the offline Android APK.');
+        return;
+      }
       setStrataBusy(true);
       setStrataError(null);
       try {
-        const res = await fetch('/api/strata-bridge/connect', {
+        const res = await fetch(apiUrl('/api/strata-bridge/connect', relayBaseUrl), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(options),
@@ -114,44 +218,79 @@ export default function App() {
         setStrataBusy(false);
       }
     },
-    []
+    [isNativeApp, relayBaseUrl]
   );
 
   const handleStrataDisconnect = useCallback(async () => {
+    if (isNativeApp && !relayBaseUrl) return;
     setStrataBusy(true);
     setStrataError(null);
     try {
-      const res = await fetch('/api/strata-bridge/disconnect', { method: 'POST' });
+      const res = await fetch(apiUrl('/api/strata-bridge/disconnect', relayBaseUrl), { method: 'POST' });
       if (res.ok) {
         setStrataStatus((await res.json()) as StrataBridgeStatus);
       }
     } finally {
       setStrataBusy(false);
     }
-  }, []);
+  }, [isNativeApp, relayBaseUrl]);
 
-  const handleToggleStrataPath = useCallback(async (slot: 0 | 1 | 2) => {
-    setStrataBusy(true);
-    setStrataError(null);
-    try {
-      const res = await fetch('/api/strata-bridge/path-toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slot }),
-      });
-      if (res.ok) {
-        setStrataStatus((await res.json()) as StrataBridgeStatus);
+  const handleToggleStrataPath = useCallback(
+    async (slot: 0 | 1 | 2) => {
+      if (isNativeApp && !relayBaseUrl) return;
+      setStrataBusy(true);
+      setStrataError(null);
+      try {
+        const res = await fetch(apiUrl('/api/strata-bridge/path-toggle', relayBaseUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slot }),
+        });
+        if (res.ok) {
+          setStrataStatus((await res.json()) as StrataBridgeStatus);
+        }
+      } finally {
+        setStrataBusy(false);
       }
-    } finally {
-      setStrataBusy(false);
-    }
-  }, []);
+    },
+    [isNativeApp, relayBaseUrl]
+  );
+
+  const handleUpdateEncryption = useCallback(
+    async (enabled: boolean, passphrase?: string) => {
+      if (isNativeApp && !relayBaseUrl) return;
+      setStrataBusy(true);
+      setStrataError(null);
+      try {
+        const res = await fetch(apiUrl('/api/strata-bridge/encryption', relayBaseUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled, passphrase }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (data.status) setStrataStatus(data.status as StrataBridgeStatus);
+          throw new Error(data.error || `Encryption update failed (${res.status})`);
+        }
+        setStrataStatus(data as StrataBridgeStatus);
+      } catch (err) {
+        setStrataError(err instanceof Error ? err.message : 'Failed to update encryption.');
+      } finally {
+        setStrataBusy(false);
+      }
+    },
+    [isNativeApp, relayBaseUrl]
+  );
 
   const handleRunStrataSelfTest = useCallback(async (): Promise<StrataSelfTestResult | null> => {
+    if (isNativeApp && !relayBaseUrl) {
+      setStrataError('Set a SemantLink Relay Server URL first to run Strata E2E from the Android APK.');
+      return null;
+    }
     setStrataBusy(true);
     setStrataError(null);
     try {
-      const res = await fetch('/api/strata-bridge/self-test', { method: 'POST' });
+      const res = await fetch(apiUrl('/api/strata-bridge/self-test', relayBaseUrl), { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         if (data.status) setStrataStatus(data.status as StrataBridgeStatus);
@@ -166,24 +305,62 @@ export default function App() {
     } finally {
       setStrataBusy(false);
     }
-  }, []);
+  }, [isNativeApp, relayBaseUrl]);
 
   // Automatically ship every real SL / SD / SA binary frame over Strata when auto-transmit is enabled
   const handleSemanticFrameEncoded = useCallback(
-    async (payload: { binaryBase64: string; magic: 'SL' | 'SD' | 'SA'; streamSeq?: number }) => {
+    async (payload: {
+      binaryBase64: string;
+      magic: 'SL' | 'SD' | 'SA';
+      streamSeq?: number;
+      safetyLayer?: SafetyLayerProof;
+    }) => {
+      if (isNativeApp && !relayBaseUrl) return;
       if (!autoTransmitStrata || !strataStatus?.connected || strataStatus.activePathCount === 0) {
         return;
       }
+      const clientFrameId = `${payload.magic}-${payload.streamSeq ?? Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      const requestBody = {
+        binaryBase64: payload.binaryBase64,
+        envelope: 'crc32',
+        policy: dispatchPolicy,
+        streamSeq: payload.streamSeq,
+        safetyLayer: payload.safetyLayer,
+        clientFrameId,
+      };
+      const targetEndpoint = apiUrl('/api/strata-bridge/transmit', relayBaseUrl);
+
       try {
-        const res = await fetch('/api/strata-bridge/transmit', {
+        // On Android APK with native StrataBond plugin, blast simultaneously over Wi-Fi + Cellular sockets
+        if (isNativeApp && isNativeBondPluginAvailable() && relayBaseUrl) {
+          const nativeRes = await nativeDualRadioPost(targetEndpoint, requestBody);
+          if (nativeRes) {
+            setNativeRadioStatus((prev) => ({
+              ...prev,
+              lastWinner: nativeRes.winner,
+              lastDualDispatched: nativeRes.dualDispatched,
+              lastLatencyMs: nativeRes.latencyMs,
+            }));
+            if (nativeRes.ok && nativeRes.responseBody) {
+              const parsed = JSON.parse(nativeRes.responseBody) as {
+                status?: StrataBridgeStatus;
+                error?: string;
+              };
+              if (parsed.status) {
+                setStrataStatus(parsed.status);
+                setStrataError(null);
+              }
+            }
+            return;
+          }
+        }
+
+        const res = await fetch(targetEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            binaryBase64: payload.binaryBase64,
-            envelope: 'crc32',
-            policy: dispatchPolicy,
-            streamSeq: payload.streamSeq,
-          }),
+          body: JSON.stringify(requestBody),
         });
         const data = await res.json();
         if (res.ok && data.status) {
@@ -196,7 +373,14 @@ export default function App() {
         // Keep codec UI responsive even if remote Strata peer drops transiently
       }
     },
-    [autoTransmitStrata, strataStatus?.connected, strataStatus?.activePathCount, dispatchPolicy]
+    [
+      isNativeApp,
+      relayBaseUrl,
+      autoTransmitStrata,
+      strataStatus?.connected,
+      strataStatus?.activePathCount,
+      dispatchPolicy,
+    ]
   );
 
   const handleRecordBenchmark = useCallback(
@@ -219,14 +403,37 @@ export default function App() {
     setBenchmarks(REFERENCE_BENCHMARKS);
   }, []);
 
+  const handleLiveStreamStateChange = useCallback(
+    (streaming: boolean, stats: { framesSent: number; liveKbps: number }) => {
+      setIsFieldLive(streaming);
+      setLiveBroadcastStats(stats);
+    },
+    []
+  );
+
+  const handleOneTapGoLive = useCallback(async () => {
+    if (isFieldLive) {
+      setStopLiveNonce((n) => n + 1);
+      return;
+    }
+    setEngineMode('offline-edge');
+    setAutoTransmitStrata(true);
+    setActiveTab('visual');
+    if (!strataStatus?.connected && (!isNativeApp || relayBaseUrl)) {
+      await handleStrataConnect({ mode: 'local' });
+    }
+    window.setTimeout(() => {
+      setGoLiveNonce((n) => n + 1);
+    }, 60);
+  }, [isFieldLive, strataStatus?.connected, isNativeApp, relayBaseUrl, handleStrataConnect]);
+
   const handlePrimaryAction = () => {
     if (activeTab === 'strata') {
-      handleRunStrataSelfTest();
-    } else if (activeTab === 'spectrum' || activeTab === 'benchmarks') {
-      setActiveTab('visual');
-      setTimeout(() => setTriggerNonce((n) => n + 1), 60);
-    } else {
+      void handleRunStrataSelfTest();
+    } else if (activeTab === 'audio') {
       setTriggerNonce((n) => n + 1);
+    } else {
+      void handleOneTapGoLive();
     }
   };
 
@@ -234,6 +441,7 @@ export default function App() {
     { id: 'visual', label: 'Visual Codec' },
     { id: 'audio', label: 'Audio Codec' },
     { id: 'strata', label: 'Strata Link' },
+    { id: 'receiver', label: 'Live Receiver' },
     { id: 'spectrum', label: 'Spectrum Lab' },
     { id: 'benchmarks', label: 'Benchmarks' },
   ];
@@ -286,9 +494,27 @@ export default function App() {
             <button
               type="button"
               onClick={handlePrimaryAction}
-              className="px-4 py-2 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded transition-colors whitespace-nowrap shrink-0"
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded transition-colors whitespace-nowrap shrink-0 ${
+                isFieldLive && activeTab !== 'strata' && activeTab !== 'audio'
+                  ? 'bg-rose-600 hover:bg-rose-700'
+                  : 'bg-sky-700 hover:bg-sky-800'
+              }`}
             >
-              {activeTab === 'strata' ? 'Run Strata E2E' : 'Run Transmission'}
+              {activeTab === 'strata' ? (
+                'Run Strata E2E'
+              ) : activeTab === 'audio' ? (
+                'Transmit Voice'
+              ) : isFieldLive ? (
+                <>
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  Stop Live
+                </>
+              ) : (
+                <>
+                  <Radio className="w-3.5 h-3.5" />
+                  Go Live
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -307,11 +533,97 @@ export default function App() {
                 over congested radio spectrum—then bond and deliver them over Strata multipath transport.
               </p>
             </div>
-            <div className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap">
-              Active Slice: {rfConfig.spectrumSliceMhz} MHz · SNR {rfConfig.snrDb} dB · Strata{' '}
-              {strataStatus?.connected ? `${strataStatus.activePathCount}/3 paths` : 'offline'}
+            <div className="flex flex-col sm:items-end gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQrModalOpen(true)}
+                  disabled={!strataStatus?.cid}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded transition-colors whitespace-nowrap disabled:opacity-40"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  Pair Device (QR)
+                </button>
+                <div className="inline-flex items-center p-0.5 bg-slate-200/80 rounded border border-slate-300/70">
+                  <button
+                    type="button"
+                    onClick={() => setEngineMode('offline-edge')}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                      engineMode === 'offline-edge'
+                        ? 'bg-white text-teal-800 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Offline Edge (0 Cloud)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEngineMode('cloud-gemini')}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                      engineMode === 'cloud-gemini'
+                        ? 'bg-white text-sky-800 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Cloud Gemini
+                  </button>
+                </div>
+              </div>
+              <div className="text-xs font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                Slice {rfConfig.spectrumSliceMhz} MHz · SNR {rfConfig.snrDb} dB · Strata{' '}
+                {strataStatus?.connected
+                  ? `${strataStatus.mode === 'remote' ? 'remote' : 'local'} ${strataStatus.activePathCount}/3`
+                  : 'off'}
+                {strataStatus?.encryptionEnabled ? ' · AES-256-GCM' : ''}
+              </div>
             </div>
           </div>
+
+          {isFieldLive && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-900 text-slate-100 rounded-md border border-slate-800">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-teal-300">
+                  <Radio className="w-3.5 h-3.5 animate-pulse" />
+                  LIVE FIELD BROADCAST
+                </span>
+                <span className="text-slate-400">·</span>
+                <span>{liveBroadcastStats.framesSent} frames</span>
+                <span className="text-slate-400">·</span>
+                <span>{liveBroadcastStats.liveKbps.toFixed(1)} kbps</span>
+                <span className="text-slate-400">·</span>
+                <span>{strataStatus?.activePathCount ?? 0}/3 paths</span>
+                <span className="text-slate-400">·</span>
+                <span className="text-sky-300">
+                  {strataStatus?.connectedReceivers ?? 0} receiver
+                  {(strataStatus?.connectedReceivers ?? 0) === 1 ? '' : 's'} live
+                </span>
+                {nativeRadioStatus.bondedActive && (
+                  <>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-teal-300 font-semibold">WI-FI + CELL BONDED</span>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQrModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white hover:bg-slate-100 rounded transition-colors"
+                >
+                  <QrCode className="w-3.5 h-3.5 text-sky-700" />
+                  Scan QR on Device 2
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStopLiveNonce((n) => n + 1)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded transition-colors"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  Stop
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Full-Width 4-Column Quantitative Telemetry Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-md divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
@@ -392,9 +704,13 @@ export default function App() {
             rfConfig={rfConfig}
             onChangeRf={setRfConfig}
             triggerNonce={triggerNonce}
+            goLiveNonce={goLiveNonce}
+            stopLiveNonce={stopLiveNonce}
+            onLiveStreamStateChange={handleLiveStreamStateChange}
             onRecordBenchmark={handleRecordBenchmark}
             onLiveMetricsChange={setLiveSummary}
             onSemanticFrameEncoded={handleSemanticFrameEncoded}
+            engineMode={engineMode}
           />
         )}
 
@@ -406,6 +722,7 @@ export default function App() {
             onRecordBenchmark={handleRecordBenchmark}
             onLiveMetricsChange={setLiveSummary}
             onSemanticFrameEncoded={handleSemanticFrameEncoded}
+            engineMode={engineMode}
           />
         )}
 
@@ -422,9 +739,29 @@ export default function App() {
             onConnect={handleStrataConnect}
             onDisconnect={handleStrataDisconnect}
             onTogglePath={handleToggleStrataPath}
+            onUpdateEncryption={handleUpdateEncryption}
             onRunSelfTest={handleRunStrataSelfTest}
+            onOpenLiveReceiver={() => setActiveTab('receiver')}
+            onShowPairingQr={() => setQrModalOpen(true)}
+            relayBaseUrl={relayBaseUrl}
+            onChangeRelayBaseUrl={handleChangeRelayBaseUrl}
+            isNativeApp={isNativeApp}
+            nativeRadioStatus={nativeRadioStatus}
             busy={strataBusy}
             errorMsg={strataError}
+          />
+        )}
+
+        {activeTab === 'receiver' && (
+          <LiveReceiverPanel
+            defaultCid={initialDeepLink.cid || strataStatus?.cid || ''}
+            connectedReceivers={strataStatus?.connectedReceivers ?? 0}
+            encryptionEnabled={Boolean(strataStatus?.encryptionEnabled)}
+            autoConnectOnMount={initialDeepLink.openReceiver}
+            relayBaseUrl={relayBaseUrl}
+            onChangeRelayBaseUrl={handleChangeRelayBaseUrl}
+            onShowPairingQr={() => setQrModalOpen(true)}
+            isNativeApp={isNativeApp}
           />
         )}
 
@@ -464,6 +801,13 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('receiver')}
+              className="hover:text-slate-900"
+            >
+              Live Receiver
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('spectrum')}
               className="hover:text-slate-900"
             >
@@ -479,6 +823,16 @@ export default function App() {
           </div>
         </div>
       </footer>
+      <PairingQrModal
+        open={qrModalOpen}
+        onClose={() => setQrModalOpen(false)}
+        cid={strataStatus?.cid || initialDeepLink.cid || ''}
+        relayBaseUrl={relayBaseUrl}
+        activePathCount={strataStatus?.activePathCount ?? 0}
+        connectedReceivers={strataStatus?.connectedReceivers ?? 0}
+        encryptionEnabled={Boolean(strataStatus?.encryptionEnabled)}
+        onOpenLocalReceiver={() => setActiveTab('receiver')}
+      />
     </div>
   );
 }

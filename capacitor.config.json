@@ -1,0 +1,12 @@
+{
+  "appId": "com.semantlink.field",
+  "appName": "SemantLink",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

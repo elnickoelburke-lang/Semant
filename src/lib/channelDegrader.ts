@@ -145,14 +145,64 @@ export async function renderConventionalDegradedCanvas(
  * using Web Audio API OfflineAudioContext (narrowband radio bandpass, calibrated SNR static,
  * and wireless packet drop micro-stutters).
  */
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return win.AudioContext ?? win.webkitAudioContext ?? null;
+}
+
+function tryExtractPcmWavPeaks(bytes: Uint8Array, bins: number): number[] | null {
+  if (bytes.byteLength <= 44) return null;
+  // Check RIFF....WAVE header and 16-bit PCM format tag (1)
+  if (
+    bytes[0] !== 0x52 ||
+    bytes[1] !== 0x49 ||
+    bytes[2] !== 0x46 ||
+    bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 ||
+    bytes[9] !== 0x41 ||
+    bytes[10] !== 0x56 ||
+    bytes[11] !== 0x45
+  ) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const audioFormat = view.getUint16(20, true);
+  const bitsPerSample = view.getUint16(34, true);
+  if (audioFormat !== 1 || bitsPerSample !== 16) return null;
+  const sampleCount = Math.floor((bytes.byteLength - 44) / 2);
+  if (sampleCount <= 0) return null;
+  const samples = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    samples[i] = view.getInt16(44 + i * 2, true) / 32768;
+  }
+  return extractWaveformPeaks(samples, bins);
+}
+
 export async function synthesizeNoisyRfAudioBlob(
   cleanAudioBytes: ArrayBuffer,
   snrDb: number,
   packetErrorRate: number
 ): Promise<{ blobUrl: string; peaks: number[] }> {
-  const tempCtx = new AudioContext();
-  const decoded = await tempCtx.decodeAudioData(cleanAudioBytes.slice(0));
-  await tempCtx.close();
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx || typeof OfflineAudioContext === 'undefined') {
+    const fallbackBlob = new Blob([cleanAudioBytes], { type: 'audio/wav' });
+    const fallbackPeaks =
+      tryExtractPcmWavPeaks(new Uint8Array(cleanAudioBytes), 140) ??
+      Array.from({ length: 140 }, () => 0.2);
+    return { blobUrl: URL.createObjectURL(fallbackBlob), peaks: fallbackPeaks };
+  }
+
+  const tempCtx = new AudioCtx();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await tempCtx.decodeAudioData(cleanAudioBytes.slice(0));
+  } finally {
+    await tempCtx.close().catch(() => {});
+  }
 
   const sampleRate = decoded.sampleRate;
   const length = decoded.length;
@@ -212,10 +262,18 @@ export async function extractAudioPeaksFromBase64(base64: string): Promise<numbe
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  const ctx = new AudioContext();
-  const decoded = await ctx.decodeAudioData(bytes.buffer.slice(0));
-  await ctx.close();
-  return extractWaveformPeaks(decoded.getChannelData(0), 140);
+  const directWavPeaks = tryExtractPcmWavPeaks(bytes, 140);
+  if (directWavPeaks) return directWavPeaks;
+
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx) return Array.from({ length: 140 }, () => 0.18);
+  const ctx = new AudioCtx();
+  try {
+    const decoded = await ctx.decodeAudioData(bytes.buffer.slice(0));
+    return extractWaveformPeaks(decoded.getChannelData(0), 140);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
 }
 
 function extractWaveformPeaks(samples: Float32Array, bins: number): number[] {

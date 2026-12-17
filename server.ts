@@ -385,6 +385,29 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '18mb' }));
 
+  // Allow Capacitor Android / iOS WebView apps to pair with this SemantLink relay server
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      (origin === 'https://localhost' ||
+        origin === 'http://localhost' ||
+        origin === 'capacitor://localhost' ||
+        origin.startsWith('http://localhost:') ||
+        origin.startsWith('http://127.0.0.1:'))
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -1106,6 +1129,9 @@ Input utterance: "${sourceTranscript}"`,
         policy = 'mirror',
         streamSeq,
         simulatePathDrop = false,
+        safetyLayer,
+        clientFrameId,
+        radioTransport,
       } = req.body as {
         binaryBase64?: string;
         binaryHex?: string;
@@ -1113,6 +1139,19 @@ Input utterance: "${sourceTranscript}"`,
         policy?: StrataDispatchPolicy;
         streamSeq?: number;
         simulatePathDrop?: boolean;
+        clientFrameId?: string;
+        radioTransport?: string;
+        safetyLayer?: {
+          microThumbnailDataUrl: string;
+          microThumbnailBytes: number;
+          anomalies: Array<{
+            id: string;
+            bbox: [number, number, number, number];
+            score: number;
+            reason: string;
+          }>;
+          coveragePct: number;
+        };
       };
 
       let wireBytes: Uint8Array;
@@ -1130,6 +1169,9 @@ Input utterance: "${sourceTranscript}"`,
         policy: policy === 'fec' ? 'fec' : 'mirror',
         streamSeq: typeof streamSeq === 'number' ? streamSeq : undefined,
         simulatePathDrop: Boolean(simulatePathDrop),
+        safetyLayer,
+        clientFrameId: typeof clientFrameId === 'string' ? clientFrameId : undefined,
+        radioTransport: typeof radioTransport === 'string' ? radioTransport : undefined,
       });
       return res.json(result);
     } catch (err) {
@@ -1146,6 +1188,67 @@ Input utterance: "${sourceTranscript}"`,
       const msg = err instanceof Error ? err.message : 'Strata self-test failed.';
       return res.status(500).json({ error: msg, status: strataBridge.getStatus() });
     }
+  });
+
+  app.post('/api/strata-bridge/encryption', (req, res) => {
+    try {
+      const enabled = Boolean(req.body?.enabled);
+      const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : undefined;
+      return res.json(strataBridge.configureEncryption(enabled, passphrase));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update encryption settings.';
+      return res.status(400).json({ error: msg, status: strataBridge.getStatus() });
+    }
+  });
+
+  // Two-Device Live Receiver: issue short-lived ticket (never puts passphrase in URL query logs)
+  app.post('/api/strata-bridge/receiver-auth', (req, res) => {
+    try {
+      const cid = typeof req.body?.cid === 'string' ? req.body.cid : '';
+      const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : undefined;
+      const allowSessionRefresh = Boolean(req.body?.allowSessionRefresh);
+      const issued = strataBridge.issueReceiverTicket(cid, passphrase, allowSessionRefresh);
+      return res.json(issued);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Receiver authentication failed.';
+      return res.status(401).json({ error: msg });
+    }
+  });
+
+  // Two-Device Live Receiver: real-time Server-Sent Events stream of verified SL/SD/SA frames
+  app.get('/api/strata-bridge/events', (req, res) => {
+    const ticket = String(req.query.ticket || '').trim();
+    if (!ticket) {
+      return res.status(401).json({ error: 'Missing receiver session ticket.' });
+    }
+
+    let sub: ReturnType<typeof strataBridge.subscribeReceiver>;
+    try {
+      sub = strataBridge.subscribeReceiver(ticket, (event) => {
+        res.write(`event: frame\ndata: ${JSON.stringify(event)}\n\n`);
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unauthorized receiver ticket.';
+      return res.status(401).json({ error: msg });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    // Send authoritative initial sync state right on connect
+    res.write(`event: init\ndata: ${JSON.stringify(sub.init)}\n\n`);
+
+    const keepalive = setInterval(() => {
+      res.write(`: keepalive ${Date.now()}\n\n`);
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      sub.unsubscribe();
+    });
   });
 
   // Mount Vite dev middleware in development, or serve built dist/ in production
@@ -1168,6 +1271,16 @@ Input utterance: "${sourceTranscript}"`,
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SemantLink v2 server listening on http://0.0.0.0:${PORT}`);
+    const envStrataUrl = (process.env.STRATA_URL || '').trim();
+    const envStrataPassphrase = (process.env.STRATA_PASSPHRASE || '').trim();
+    if (envStrataUrl || envStrataPassphrase) {
+      strataBridge.startAutoBindRemote({
+        strataUrl: envStrataUrl,
+        cid: (process.env.STRATA_CID || '').trim() || undefined,
+        token: (process.env.STRATA_TOKEN || '').trim() || undefined,
+        passphrase: envStrataPassphrase || undefined,
+      });
+    }
   });
 }
 

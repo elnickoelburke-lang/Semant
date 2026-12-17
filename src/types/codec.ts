@@ -1,4 +1,19 @@
 export type QuantizationBits = 8 | 12 | 16;
+export type CodecEngineMode = 'offline-edge' | 'cloud-gemini';
+
+export interface SafetyAnomalyRegion {
+  id: string;
+  bbox: [number, number, number, number];
+  score: number;
+  reason: string;
+}
+
+export interface SafetyLayerProof {
+  microThumbnailDataUrl: string;
+  microThumbnailBytes: number;
+  anomalies: SafetyAnomalyRegion[];
+  coveragePct: number;
+}
 
 export interface SemanticEntity {
   id: string;
@@ -75,9 +90,11 @@ export interface VisualEncodeResponse {
   reconstructedImageDataUrl: string;
   decoderModel: string;
   codecVersion?: 2;
+  engineMode?: CodecEngineMode;
   streamSeq?: number;
   crc32Verified?: boolean;
   quantizationMetrics?: QuantizationMetricsSummary;
+  safetyLayer?: SafetyLayerProof;
   metrics: {
     width: number;
     height: number;
@@ -134,7 +151,9 @@ export interface DeltaEncodeResponse {
   reconstructedImageDataUrl: string;
   decoderModel: string;
   codecVersion?: 2;
+  engineMode?: CodecEngineMode;
   crc32Verified?: boolean;
+  safetyLayer?: SafetyLayerProof;
   metrics: {
     rawFrameBBytes: number;
     estimatedH264PFrameBytes: number;
@@ -150,6 +169,11 @@ export interface DeltaEncodeResponse {
   };
   binaryBase64?: string;
   binaryHex: string;
+  autoBaseKeyframe?: {
+    binaryBase64: string;
+    streamSeq: number;
+    safetyLayer?: SafetyLayerProof;
+  };
 }
 
 export type VoiceProfile = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
@@ -171,6 +195,7 @@ export interface AudioCodecResponse {
   reconstructedAudioBase64: string;
   reconstructedMimeType: string;
   codecVersion?: 2;
+  engineMode?: CodecEngineMode;
   crc32Verified?: boolean;
   metrics: {
     durationSec: number;

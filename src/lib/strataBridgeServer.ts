@@ -26,16 +26,25 @@ import type {
   WireEnvelopeKind,
 } from '../../semantlink-v2/packages/semantlink-core/index.ts';
 import type {
+  DecodedReceiverAudioEvent,
   StrataBrainMode,
   StrataBridgeMode,
   StrataBridgeStatus,
   StrataDispatchPolicy,
+  StrataLiveBroadcastEvent,
   StrataPathStatus,
+  StrataReceiverInitPayload,
   StrataSelfTestCheck,
   StrataSelfTestResult,
   StrataTransmitResult,
   StrataTransmittedFrameLog,
 } from './strataBridgeTypes.ts';
+import {
+  decryptWirePayload,
+  encryptWirePayload,
+  getKeyFingerprint,
+  isEncryptedWirePayload,
+} from './wireCrypto.ts';
 
 function generateCidHex(): string {
   return crypto.randomBytes(8).toString('hex');
@@ -122,6 +131,14 @@ export class StrataBridgeController {
   private nextRemoteStreamId = 2;
   private nextBlockId = 1;
   private lastError: string | null = null;
+  private encryptionEnabled = true;
+  private encryptionPassphrase: string = crypto.randomBytes(16).toString('hex');
+  private customPassphraseSet = false;
+  private receiverSubscribers = new Set<(event: StrataLiveBroadcastEvent) => void>();
+  private receiverTickets = new Map<string, { cid: string; expiresAt: number }>();
+  private latestVisualEvent: StrataLiveBroadcastEvent | null = null;
+  private recentAudioEvents: StrataLiveBroadcastEvent[] = [];
+  private seenClientFrameIds = new Map<string, StrataTransmitResult>();
   private recentFrames: StrataTransmittedFrameLog[] = [];
   private totals = {
     semanticFramesSent: 0,
@@ -131,7 +148,136 @@ export class StrataBridgeController {
     fecRecovered: 0,
     crcErrors: 0,
     remoteSha256Verified: 0,
+    encryptedFramesSent: 0,
   };
+  private autoBindTimer: ReturnType<typeof setInterval> | null = null;
+
+  public startAutoBindRemote(config: {
+    strataUrl: string;
+    cid?: string;
+    token?: string;
+    passphrase?: string;
+  }): void {
+    const trimmedUrl = config.strataUrl.trim();
+    if (config.passphrase && config.passphrase.trim().length >= 4) {
+      this.configureEncryption(true, config.passphrase.trim());
+    }
+    if (!trimmedUrl) return;
+
+    const attemptBind = async () => {
+      if (this.connected && this.mode === 'remote' && this.strataUrl === trimmedUrl.replace(/\/+$/, '')) {
+        return;
+      }
+      try {
+        await this.connect({
+          mode: 'remote',
+          strataUrl: trimmedUrl,
+          cid: config.cid,
+          token: config.token,
+        });
+        console.log(`[StrataBridge] Auto-bound remote Strata server at ${trimmedUrl} (CID ${this.cid})`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Stay operational on built-in local concentrator while retrying remote in background
+        this.lastError = `Waiting for remote Strata (${trimmedUrl}): ${msg}`;
+      }
+    };
+
+    void attemptBind();
+    if (this.autoBindTimer) clearInterval(this.autoBindTimer);
+    this.autoBindTimer = setInterval(() => {
+      void attemptBind();
+    }, 15000);
+  }
+
+  public configureEncryption(enabled: boolean, passphrase?: string): StrataBridgeStatus {
+    this.encryptionEnabled = enabled;
+    if (typeof passphrase === 'string' && passphrase.trim().length > 0) {
+      if (passphrase.trim().length < 4) {
+        throw new Error('Encryption passphrase must be at least 4 characters.');
+      }
+      this.encryptionPassphrase = passphrase.trim();
+      this.customPassphraseSet = true;
+    } else if (enabled && !this.encryptionPassphrase) {
+      this.encryptionPassphrase = crypto.randomBytes(16).toString('hex');
+    }
+    return this.getStatus();
+  }
+
+  public issueReceiverTicket(
+    cidInput: string,
+    passphraseInput?: string,
+    allowSessionRefresh = false
+  ): { ticket: string; cid: string; refreshedSession?: boolean } {
+    const cleanCid = cidInput.trim().toLowerCase();
+    if (!this.cid) {
+      throw new Error('No active Strata session on this concentrator.');
+    }
+    let refreshedSession = false;
+    if (cleanCid && cleanCid !== this.cid) {
+      if (allowSessionRefresh) {
+        refreshedSession = true;
+      } else {
+        throw new Error(`Session CID mismatch. Active CID is ${this.cid}.`);
+      }
+    }
+    const supplied = (passphraseInput || '').trim();
+    if (this.encryptionEnabled && (this.customPassphraseSet || supplied.length > 0)) {
+      const a = Buffer.from(supplied, 'utf8');
+      const b = Buffer.from(this.encryptionPassphrase, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        throw new Error('Invalid AES-256-GCM passphrase for this session.');
+      }
+    }
+    const ticket = crypto.randomBytes(24).toString('hex');
+    this.receiverTickets.set(ticket, {
+      cid: this.cid,
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    });
+    // Prune expired tickets
+    const now = Date.now();
+    for (const [k, v] of this.receiverTickets.entries()) {
+      if (v.expiresAt < now) this.receiverTickets.delete(k);
+    }
+    return { ticket, cid: this.cid, refreshedSession };
+  }
+
+  public subscribeReceiver(
+    ticket: string,
+    listener: (event: StrataLiveBroadcastEvent) => void
+  ): { init: StrataReceiverInitPayload; unsubscribe: () => void } {
+    const rec = this.receiverTickets.get(ticket);
+    if (!rec || rec.expiresAt < Date.now()) {
+      throw new Error('Invalid or expired receiver session ticket.');
+    }
+    this.receiverSubscribers.add(listener);
+    const init: StrataReceiverInitPayload = {
+      cid: rec.cid,
+      connectedReceivers: this.receiverSubscribers.size,
+      status: this.getStatus(),
+      latestVisualEvent: this.latestVisualEvent,
+      recentAudioEvents: this.recentAudioEvents.slice(0, 12),
+    };
+    const unsubscribe = () => {
+      this.receiverSubscribers.delete(listener);
+    };
+    return { init, unsubscribe };
+  }
+
+  private broadcastToReceivers(event: StrataLiveBroadcastEvent): void {
+    if (event.magic === 'SL' || event.magic === 'SD') {
+      this.latestVisualEvent = event;
+    } else if (event.magic === 'SA') {
+      this.recentAudioEvents = [event, ...this.recentAudioEvents].slice(0, 20);
+    }
+    for (const listener of this.receiverSubscribers) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore broken client stream writes
+      }
+    }
+  }
 
   private getActivePaths(): StrataPathStatus[] {
     return this.paths.filter((p) => p.connected && !p.severed);
@@ -162,6 +308,12 @@ export class StrataBridgeController {
       operationalMode,
       recommendedQuantizationBits: hint.preferredQuantizationBits ?? 12,
       activePathCount,
+      encryptionEnabled: this.encryptionEnabled,
+      keyFingerprint:
+        this.encryptionEnabled && this.cid
+          ? getKeyFingerprint(this.encryptionPassphrase, this.cid)
+          : null,
+      connectedReceivers: this.receiverSubscribers.size,
       paths: this.paths.map((p) => ({ ...p })),
       totals: { ...this.totals },
       recentFrames: this.recentFrames.slice(0, 24),
@@ -214,8 +366,10 @@ export class StrataBridgeController {
         fecRecovered: 0,
         crcErrors: 0,
         remoteSha256Verified: 0,
+        encryptedFramesSent: 0,
       };
       this.recentFrames = [];
+      this.seenClientFrameIds.clear();
       return this.getStatus();
     }
 
@@ -263,8 +417,10 @@ export class StrataBridgeController {
         fecRecovered: 0,
         crcErrors: 0,
         remoteSha256Verified: 0,
+        encryptedFramesSent: 0,
       };
       this.recentFrames = [];
+      this.seenClientFrameIds.clear();
 
       // Probe all 3 path slots on remote Strata server to measure real RTTs
       await Promise.all(
@@ -311,9 +467,31 @@ export class StrataBridgeController {
     policy?: StrataDispatchPolicy;
     streamSeq?: number;
     simulatePathDrop?: boolean;
+    safetyLayer?: StrataLiveBroadcastEvent['safetyLayer'];
+    clientFrameId?: string;
+    radioTransport?: string;
   }): Promise<StrataTransmitResult> {
     if (!this.connected || !this.cid) {
       throw new Error('Strata bridge is disconnected. Connect to Local or Remote Strata first.');
+    }
+
+    // Dual-radio Android MIRROR_DUP deduplication: if Wi-Fi and Cellular both deliver the same
+    // clientFrameId simultaneously, accept the first and cleanly deduplicate the second arrival.
+    const rawFrameId = params.clientFrameId?.trim();
+    const frameKey = rawFrameId ? `${this.cid}:${rawFrameId}` : '';
+    if (frameKey) {
+      const prior = this.seenClientFrameIds.get(frameKey);
+      if (prior) {
+        this.totals.duplicatesDeduped += 1;
+        return {
+          ...prior,
+          entry: {
+            ...prior.entry,
+            deduped: true,
+          },
+          status: this.getStatus(),
+        };
+      }
     }
 
     const activePaths = this.getActivePaths();
@@ -329,11 +507,135 @@ export class StrataBridgeController {
       throw new Error('Payload does not start with a valid SemantLink v2 magic header (SL, SD, or SA).');
     }
 
-    if (this.mode === 'remote') {
-      return this.transmitRemote(payload, magic, policy, params.streamSeq ?? this.nextGlobalSeq, activePaths, t0, Boolean(params.simulatePathDrop));
+    const result =
+      this.mode === 'remote'
+        ? await this.transmitRemote(
+            payload,
+            magic,
+            policy,
+            params.streamSeq ?? this.nextGlobalSeq,
+            activePaths,
+            t0,
+            Boolean(params.simulatePathDrop),
+            params.safetyLayer
+          )
+        : this.transmitLocal(
+            payload,
+            magic,
+            policy,
+            params.streamSeq ?? this.nextGlobalSeq,
+            activePaths,
+            t0,
+            Boolean(params.simulatePathDrop),
+            params.safetyLayer
+          );
+
+    if (frameKey) {
+      this.seenClientFrameIds.set(frameKey, result);
+      if (this.seenClientFrameIds.size > 256) {
+        const oldestKey = this.seenClientFrameIds.keys().next().value;
+        if (oldestKey) this.seenClientFrameIds.delete(oldestKey);
+      }
     }
 
-    return this.transmitLocal(payload, magic, policy, params.streamSeq ?? this.nextGlobalSeq, activePaths, t0, Boolean(params.simulatePathDrop));
+    return result;
+  }
+
+  private buildBootstrapKeyframeForDelta(delta: VisualDeltaV2): SceneState {
+    return {
+      streamSeq: delta.baseKeyframeSeq,
+      quantizationBits: delta.quantizationBits,
+      camera: {
+        pitchDeg: 22,
+        fovDeg: 68,
+        horizonY: 0.34,
+      },
+      palette: {
+        skyTop: '#0f172a',
+        skyBottom: '#334155',
+        groundPrimary: '#1e293b',
+        groundSecondary: '#334155',
+        surfacePrimary: '#475569',
+        accent: '#0284c7',
+        lightingKelvin: 5600,
+      },
+      structures: [],
+      entities: delta.ops
+        .filter((op) => op.action !== 'entered')
+        .map((op) => ({
+          id: op.entityId,
+          category: op.category,
+          priority: op.priority,
+          bbox: op.nextBbox,
+          headingDeg: op.headingDeg,
+          velocity: op.velocity,
+          primaryColor: op.primaryColor,
+          secondaryColor: op.secondaryColor,
+          confidence: op.confidence,
+          label: op.label || `Entity ${op.entityId}`,
+        })),
+    };
+  }
+
+  private ingestLocalVerifiedFrame(params: {
+    verifyFrame: Uint8Array;
+    plaintext: Uint8Array;
+    magic: 'SL' | 'SD' | 'SA';
+    cidHex: string;
+    streamId: number;
+    pathSlot: StrataPathSlotCode;
+  }): void {
+    let ingestRes: { ok: boolean; error?: string };
+    try {
+      ingestRes = this.localReceiver.ingestStrataFrame(params.verifyFrame);
+    } catch (err) {
+      ingestRes = {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (
+      !ingestRes.ok &&
+      params.magic === 'SD' &&
+      typeof ingestRes.error === 'string' &&
+      ingestRes.error.includes('base keyframe seq=')
+    ) {
+      // Recover seamlessly if a client sends an SD delta before an SL keyframe (e.g. after server restart)
+      const decodedDelta = decodeSemanticFrame(params.plaintext, 'raw');
+      if (decodedDelta.magic === 'SD') {
+        const bootstrapScene = this.buildBootstrapKeyframeForDelta(decodedDelta.frame);
+        const encodedBase = encodeVisualFrame(bootstrapScene, { envelope: 'raw' });
+        const bootstrapFrame = encodeStrataFrame({
+          type: StrataFrameType.DATA,
+          pathSlot: params.pathSlot,
+          cidHex: params.cidHex,
+          streamId: params.streamId,
+          globalSeq: this.nextGlobalSeq++,
+          blockId: 0,
+          fecK: 1,
+          shardIndex: 0,
+          payload: encodedBase.wireBytes,
+        });
+        this.localReceiver.ingestStrataFrame(bootstrapFrame);
+        // Re-wrap delta with a fresh globalSeq so receiver dedup table accepts the retry
+        const retryFrame = encodeStrataFrame({
+          type: StrataFrameType.DATA,
+          pathSlot: params.pathSlot,
+          cidHex: params.cidHex,
+          streamId: params.streamId,
+          globalSeq: this.nextGlobalSeq++,
+          blockId: 0,
+          fecK: 1,
+          shardIndex: 0,
+          payload: params.plaintext,
+        });
+        ingestRes = this.localReceiver.ingestStrataFrame(retryFrame);
+      }
+    }
+    if (!ingestRes.ok) {
+      throw new Error(ingestRes.error || 'Local Strata receiver rejected decrypted frame.');
+    }
   }
 
   private transmitLocal(
@@ -343,10 +645,17 @@ export class StrataBridgeController {
     semanticSeq: number,
     activePaths: StrataPathStatus[],
     t0: number,
-    simulatePathDrop: boolean
+    simulatePathDrop: boolean,
+    safetyLayer?: StrataLiveBroadcastEvent['safetyLayer']
   ): StrataTransmitResult {
     const cidHex = this.cid!;
     const streamId = 2;
+    const encrypted = this.encryptionEnabled;
+    // Wrap plaintext SL/SD/SA inside SE v1 AES-256-GCM before multi-path STRA framing when enabled
+    const wirePayload = encrypted
+      ? encryptWirePayload(semanticPayload, this.encryptionPassphrase, cidHex)
+      : semanticPayload;
+
     let strataTotalWireBytes = 0;
     let framesEmitted = 0;
     const pathsUsed: number[] = [];
@@ -369,7 +678,7 @@ export class StrataBridgeController {
         blockId: 0,
         fecK: 1,
         shardIndex: 0,
-        payload: semanticPayload,
+        payload: wirePayload,
       });
 
       primaryPath.framesSent += 1;
@@ -378,14 +687,11 @@ export class StrataBridgeController {
       framesEmitted += 1;
       pathsUsed.push(primaryPath.slot);
 
+      let receivedPayload: Uint8Array | null = null;
       if (simulatePathDrop && secondaryPath) {
-        // Deliberately drop primary frame in flight so MIRROR_DUP on secondary path rescues it
         droppedPathSimulated = primaryPath.slot;
       } else {
-        const res = this.localReceiver.ingestStrataFrame(primaryFrame);
-        if (!res.ok) {
-          throw new Error(res.error || 'Local Strata receiver rejected primary frame.');
-        }
+        receivedPayload = primaryFrame.subarray(36);
       }
 
       if (secondaryPath) {
@@ -398,7 +704,7 @@ export class StrataBridgeController {
           blockId: 0,
           fecK: 1,
           shardIndex: 0,
-          payload: semanticPayload,
+          payload: wirePayload,
         });
         secondaryPath.framesSent += 1;
         secondaryPath.bytesSent += mirrorFrame.byteLength;
@@ -406,17 +712,44 @@ export class StrataBridgeController {
         framesEmitted += 1;
         pathsUsed.push(secondaryPath.slot);
 
-        const mirrorRes = this.localReceiver.ingestStrataFrame(mirrorFrame);
-        if (!mirrorRes.ok) {
-          throw new Error(mirrorRes.error || 'Local Strata receiver rejected mirror frame.');
+        if (receivedPayload) {
+          deduped = true;
+        } else {
+          receivedPayload = mirrorFrame.subarray(36);
         }
-        deduped = Boolean(mirrorRes.duplicate);
       }
+
+      const plaintext =
+        receivedPayload && isEncryptedWirePayload(receivedPayload)
+          ? decryptWirePayload(receivedPayload, this.encryptionPassphrase, cidHex)
+          : receivedPayload!;
+
+      const activeSlot = (secondaryPath && droppedPathSimulated !== null ? secondaryPath : primaryPath)
+        .slot as StrataPathSlotCode;
+      const verifyFrame = encodeStrataFrame({
+        type: StrataFrameType.DATA,
+        pathSlot: activeSlot,
+        cidHex,
+        streamId,
+        globalSeq: seq,
+        blockId: 0,
+        fecK: 1,
+        shardIndex: 0,
+        payload: plaintext,
+      });
+      this.ingestLocalVerifiedFrame({
+        verifyFrame,
+        plaintext,
+        magic,
+        cidHex,
+        streamId,
+        pathSlot: activeSlot,
+      });
     } else {
-      // Systematic XOR-FEC mode: split semantic frame into k=2 shards + 1 XOR parity across paths
-      const mid = Math.max(1, Math.ceil(semanticPayload.byteLength / 2));
-      const shard0 = semanticPayload.subarray(0, mid);
-      const shard1 = semanticPayload.subarray(mid);
+      // Systematic XOR-FEC mode over (encrypted or raw) wirePayload
+      const mid = Math.max(1, Math.ceil(wirePayload.byteLength / 2));
+      const shard0 = wirePayload.subarray(0, mid);
+      const shard1 = wirePayload.subarray(mid);
       const blockId = this.nextBlockId++;
       const block = encodeStrataFecBlock(blockId, [shard0, shard1]);
       const baseSeq = this.nextGlobalSeq;
@@ -469,7 +802,6 @@ export class StrataBridgeController {
         { path: p1, frame: f1, shardIdx: 1, data: shard1 },
       ];
 
-      // Always drop shard 0 if simulatePathDrop is requested or Path 0 is severed (proof of real XOR-FEC)
       const shouldDropShard0 = simulatePathDrop;
       if (shouldDropShard0) {
         droppedPathSimulated = p0.slot;
@@ -487,7 +819,6 @@ export class StrataBridgeController {
         }
       }
 
-      // Send XOR parity shard
       p2.framesSent += 1;
       p2.bytesSent += fp.byteLength;
       strataTotalWireBytes += fp.byteLength;
@@ -513,7 +844,10 @@ export class StrataBridgeController {
       reassembled.set(part0, 0);
       reassembled.set(part1, part0.byteLength);
 
-      // Feed verified reassembled semantic frame into localReceiver's SceneStateStore via a verified STRA frame
+      const plaintext = isEncryptedWirePayload(reassembled)
+        ? decryptWirePayload(reassembled, this.encryptionPassphrase, cidHex)
+        : reassembled;
+
       const verifyFrame = encodeStrataFrame({
         type: StrataFrameType.DATA,
         pathSlot: p2.slot as StrataPathSlotCode,
@@ -523,12 +857,16 @@ export class StrataBridgeController {
         blockId: 0,
         fecK: 1,
         shardIndex: 0,
-        payload: reassembled,
+        payload: plaintext,
       });
-      const ingestRes = this.localReceiver.ingestStrataFrame(verifyFrame);
-      if (!ingestRes.ok) {
-        throw new Error(ingestRes.error || 'Failed to decode XOR-FEC reassembled semantic frame.');
-      }
+      this.ingestLocalVerifiedFrame({
+        verifyFrame,
+        plaintext,
+        magic,
+        cidHex,
+        streamId,
+        pathSlot: p2.slot as StrataPathSlotCode,
+      });
     }
 
     const latestDecoded = this.localReceiver.decodedFrames[this.localReceiver.decodedFrames.length - 1];
@@ -541,6 +879,7 @@ export class StrataBridgeController {
     this.totals.strataFramesSent += framesEmitted;
     this.totals.wireBytesSent += strataTotalWireBytes;
     if (deduped) this.totals.duplicatesDeduped += 1;
+    if (encrypted) this.totals.encryptedFramesSent += 1;
     this.totals.crcErrors = this.localReceiver.crcErrors;
 
     const roundTripMs = Math.max(0.2, Number((performance.now() - t0).toFixed(2)));
@@ -559,19 +898,43 @@ export class StrataBridgeController {
       deduped,
       fecRecovered,
       crc32Verified: true,
+      encrypted,
       remoteSha256Verified: null,
       roundTripMs,
       decodeMs: latestDecoded?.decodeMs ?? 0.1,
       summary: fecRecovered
-        ? `XOR-FEC recovered dropped shard on Path ${droppedPathSimulated}; decoded ${magic} cleanly`
+        ? `XOR-FEC recovered dropped shard on Path ${droppedPathSimulated}; ${encrypted ? 'AES-256-GCM + ' : ''}${magic} decoded`
         : droppedPathSimulated !== null
-          ? `MIRROR_DUP rescued dropped Path ${droppedPathSimulated} frame in 0 ms`
+          ? `MIRROR_DUP rescued dropped Path ${droppedPathSimulated} in 0 ms${encrypted ? ' (AES-256-GCM)' : ''}`
           : deduped
-            ? `Delivered on ${pathsUsed.length} paths (${magic}); mirror duplicate deduped`
+            ? `Delivered on ${pathsUsed.length} paths (${magic}${encrypted ? ' · AES-256-GCM' : ''}); deduped`
             : `Delivered ${magic} frame (${semanticPayload.byteLength} B -> ${strataTotalWireBytes} B STRA)`,
     };
 
     this.recentFrames = [entry, ...this.recentFrames].slice(0, 30);
+
+    let decodedAudio: DecodedReceiverAudioEvent | undefined;
+    if (latestDecoded?.magic === 'SA') {
+      decodedAudio = {
+        meaningText: latestDecoded.frame.meaningText,
+        urgency: latestDecoded.frame.urgency,
+        voiceName: latestDecoded.frame.voiceName,
+        speakingRateWpm: latestDecoded.frame.speakingRateWpm,
+        prosodyStyle: latestDecoded.frame.prosodyStyle,
+      };
+    }
+
+    this.broadcastToReceivers({
+      eventId: entry.id,
+      cid: cidHex,
+      timestampIso: entry.timestampIso,
+      magic,
+      streamSeq: semanticSeq,
+      entry,
+      reconstructedSvg,
+      safetyLayer,
+      decodedAudio,
+    });
 
     return {
       ok: true,
@@ -588,7 +951,8 @@ export class StrataBridgeController {
     semanticSeq: number,
     activePaths: StrataPathStatus[],
     t0: number,
-    simulatePathDrop: boolean
+    simulatePathDrop: boolean,
+    safetyLayer?: StrataLiveBroadcastEvent['safetyLayer']
   ): Promise<StrataTransmitResult> {
     const cidHex = this.cid!;
     const token = this.token!;
@@ -599,8 +963,13 @@ export class StrataBridgeController {
       Authorization: `Bearer ${token}`,
     };
 
-    const clientSha256 = sha256Hex(semanticPayload);
-    const useFec = policy === 'fec' && activePaths.length >= 2 && semanticPayload.byteLength >= 4;
+    const encrypted = this.encryptionEnabled;
+    const wirePayload = encrypted
+      ? encryptWirePayload(semanticPayload, this.encryptionPassphrase, cidHex)
+      : semanticPayload;
+
+    const clientSha256 = sha256Hex(wirePayload);
+    const useFec = policy === 'fec' && activePaths.length >= 2 && wirePayload.byteLength >= 4;
     const expectedChunks = useFec ? 2 : 1;
 
     // 1. Initialize binary stream on remote Strata Concentrator
@@ -610,9 +979,9 @@ export class StrataBridgeController {
       body: JSON.stringify({
         streamId,
         expectedChunks,
-        expectedBytes: semanticPayload.byteLength,
+        expectedBytes: wirePayload.byteLength,
         kind: 'file',
-        fileName: `semantlink-${magic.toLowerCase()}-seq${semanticSeq}.bin`,
+        fileName: `semantlink-${magic.toLowerCase()}-seq${semanticSeq}${encrypted ? '.enc' : '.bin'}`,
         mimeType: 'application/octet-stream',
         clientSha256,
       }),
@@ -674,7 +1043,7 @@ export class StrataBridgeController {
         blockId: 0,
         fecK: 1,
         shardIndex: 0,
-        payload: semanticPayload,
+        payload: wirePayload,
       });
 
       if (simulatePathDrop && secondaryPath) {
@@ -693,15 +1062,15 @@ export class StrataBridgeController {
           blockId: 0,
           fecK: 1,
           shardIndex: 0,
-          payload: semanticPayload,
+          payload: wirePayload,
         });
         const mirrorResult = await postBinaryFrame(secondaryPath, mirrorFrame);
         deduped = Boolean(mirrorResult.duplicate);
       }
     } else {
-      const mid = Math.max(1, Math.ceil(semanticPayload.byteLength / 2));
-      const s0 = semanticPayload.subarray(0, mid);
-      const s1 = semanticPayload.subarray(mid);
+      const mid = Math.max(1, Math.ceil(wirePayload.byteLength / 2));
+      const s0 = wirePayload.subarray(0, mid);
+      const s1 = wirePayload.subarray(mid);
       const blockId = this.nextBlockId++;
       const block = encodeStrataFecBlock(blockId, [s0, s1]);
 
@@ -772,7 +1141,7 @@ export class StrataBridgeController {
     const finData = (await finRes.json()) as { ok?: boolean; verified?: boolean; serverSha256?: string };
     const remoteSha256Verified = Boolean(finData.verified || finData.serverSha256 === clientSha256);
 
-    // 3. Download reassembled binary frame back from remote Strata & decode through SemantLink v2 receiver
+    // 3. Download reassembled binary frame back from remote Strata, decrypt AES-256-GCM, and decode
     const dlRes = await fetch(`${baseUrl}/api/strata/stream/${streamId}/download`, {
       method: 'GET',
       headers: authHeaders,
@@ -782,7 +1151,10 @@ export class StrataBridgeController {
       throw new Error(`Remote Strata download failed (${dlRes.status})`);
     }
     const downloadedBytes = new Uint8Array(await dlRes.arrayBuffer());
-    const decoded = decodeSemanticFrame(downloadedBytes, 'raw');
+    const plaintextBytes = isEncryptedWirePayload(downloadedBytes)
+      ? decryptWirePayload(downloadedBytes, this.encryptionPassphrase, cidHex)
+      : downloadedBytes;
+    const decoded = decodeSemanticFrame(plaintextBytes, 'raw');
     let reconstructedSvg: string | undefined;
     if (decoded.magic === 'SL') {
       const state = this.remoteDecodeStore.applyDecodedKeyframe(decoded.frame);
@@ -792,7 +1164,10 @@ export class StrataBridgeController {
         const state = this.remoteDecodeStore.applyDecodedDelta(decoded.frame);
         reconstructedSvg = renderSceneSvg(state, { showLabels: false, showMotionVectors: true });
       } catch {
-        // Delta sent before remote keyframe cached
+        const bootstrap = this.buildBootstrapKeyframeForDelta(decoded.frame);
+        this.remoteDecodeStore.applyDecodedKeyframe(bootstrap);
+        const state = this.remoteDecodeStore.applyDecodedDelta(decoded.frame);
+        reconstructedSvg = renderSceneSvg(state, { showLabels: false, showMotionVectors: true });
       }
     }
 
@@ -800,6 +1175,7 @@ export class StrataBridgeController {
     this.totals.strataFramesSent += framesEmitted;
     this.totals.wireBytesSent += strataTotalWireBytes;
     if (deduped) this.totals.duplicatesDeduped += 1;
+    if (encrypted) this.totals.encryptedFramesSent += 1;
     if (remoteSha256Verified) this.totals.remoteSha256Verified += 1;
 
     const roundTripMs = Math.max(1, Number((performance.now() - t0).toFixed(1)));
@@ -818,13 +1194,37 @@ export class StrataBridgeController {
       deduped,
       fecRecovered,
       crc32Verified: true,
+      encrypted,
       remoteSha256Verified,
       roundTripMs,
       decodeMs: decoded.decodeMs,
-      summary: `Remote Strata verified SHA-256 (${remoteSha256Verified ? 'MATCH' : 'WARN'}) · ${magic} round-tripped in ${roundTripMs} ms`,
+      summary: `Remote Strata verified SHA-256 (${remoteSha256Verified ? 'MATCH' : 'WARN'})${encrypted ? ' · AES-256-GCM' : ''} · ${roundTripMs} ms`,
     };
 
     this.recentFrames = [entry, ...this.recentFrames].slice(0, 30);
+
+    let decodedAudio: DecodedReceiverAudioEvent | undefined;
+    if (decoded.magic === 'SA') {
+      decodedAudio = {
+        meaningText: decoded.frame.meaningText,
+        urgency: decoded.frame.urgency,
+        voiceName: decoded.frame.voiceName,
+        speakingRateWpm: decoded.frame.speakingRateWpm,
+        prosodyStyle: decoded.frame.prosodyStyle,
+      };
+    }
+
+    this.broadcastToReceivers({
+      eventId: entry.id,
+      cid: cidHex,
+      timestampIso: entry.timestampIso,
+      magic,
+      streamSeq: semanticSeq,
+      entry,
+      reconstructedSvg,
+      safetyLayer,
+      decodedAudio,
+    });
 
     return {
       ok: true,
@@ -1002,6 +1402,100 @@ export class StrataBridgeController {
         checks.push({
           id: 'sa-bonded',
           name: 'SA Speech Packet Bonded Delivery & Dedup',
+          passed: false,
+          durationMs: Number((performance.now() - t0).toFixed(2)),
+          detail: err instanceof Error ? err.message : 'Failed',
+        });
+      }
+    }
+
+    // Check 4: AES-256-GCM Authenticated Encryption + 1-bit Tamper & Wrong-Key Rejection
+    {
+      const t0 = performance.now();
+      try {
+        const probePlain = new TextEncoder().encode('SL_FIELD_AUTH_PROOF');
+        const cidHex = this.cid || '0123456789abcdef';
+        const enc = encryptWirePayload(probePlain, this.encryptionPassphrase, cidHex);
+        const decOk = decryptWirePayload(enc, this.encryptionPassphrase, cidHex);
+        const exactMatch = Buffer.compare(Buffer.from(probePlain), Buffer.from(decOk)) === 0;
+
+        const tampered = new Uint8Array(enc);
+        tampered[tampered.byteLength - 1] ^= 0x01;
+        let tamperRejected = false;
+        try {
+          decryptWirePayload(tampered, this.encryptionPassphrase, cidHex);
+        } catch {
+          tamperRejected = true;
+        }
+
+        let wrongKeyRejected = false;
+        try {
+          decryptWirePayload(enc, `${this.encryptionPassphrase}-wrong`, cidHex);
+        } catch {
+          wrongKeyRejected = true;
+        }
+
+        const passed = exactMatch && tamperRejected && wrongKeyRejected;
+        checks.push({
+          id: 'aes-gcm-auth',
+          name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
+          passed,
+          durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+          detail: passed
+            ? `32B SE v1 header (96-bit IV + 128-bit GCM tag); 1-bit tamper & wrong key both rejected`
+            : 'AES-256-GCM authentication check failed',
+        });
+      } catch (err) {
+        checks.push({
+          id: 'aes-gcm-auth',
+          name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
+          passed: false,
+          durationMs: Number((performance.now() - t0).toFixed(2)),
+          detail: err instanceof Error ? err.message : 'Failed',
+        });
+      }
+    }
+
+    // Check 4: AES-256-GCM Authenticated Encryption + 1-bit Tamper & Wrong-Key Rejection
+    {
+      const t0 = performance.now();
+      try {
+        const probePlain = new TextEncoder().encode('SL_FIELD_AUTH_PROOF');
+        const cidHex = this.cid || '0123456789abcdef';
+        const enc = encryptWirePayload(probePlain, this.encryptionPassphrase, cidHex);
+        const decOk = decryptWirePayload(enc, this.encryptionPassphrase, cidHex);
+        const exactMatch = Buffer.compare(Buffer.from(probePlain), Buffer.from(decOk)) === 0;
+
+        const tampered = new Uint8Array(enc);
+        tampered[tampered.byteLength - 1] ^= 0x01;
+        let tamperRejected = false;
+        try {
+          decryptWirePayload(tampered, this.encryptionPassphrase, cidHex);
+        } catch {
+          tamperRejected = true;
+        }
+
+        let wrongKeyRejected = false;
+        try {
+          decryptWirePayload(enc, `${this.encryptionPassphrase}-wrong`, cidHex);
+        } catch {
+          wrongKeyRejected = true;
+        }
+
+        const passed = exactMatch && tamperRejected && wrongKeyRejected;
+        checks.push({
+          id: 'aes-gcm-auth',
+          name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
+          passed,
+          durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
+          detail: passed
+            ? `32B SE v1 header (96-bit IV + 128-bit GCM tag); 1-bit tamper & wrong key both rejected`
+            : 'AES-256-GCM authentication check failed',
+        });
+      } catch (err) {
+        checks.push({
+          id: 'aes-gcm-auth',
+          name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
           passed: false,
           durationMs: Number((performance.now() - t0).toFixed(2)),
           detail: err instanceof Error ? err.message : 'Failed',

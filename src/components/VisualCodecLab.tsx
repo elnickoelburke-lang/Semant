@@ -11,16 +11,26 @@ import {
   AlertCircle,
   Download,
   X,
+  Radio,
+  Square,
 } from 'lucide-react';
 import type {
+  CodecEngineMode,
   DeltaEncodeResponse,
   QuantizationBits,
   RFChannelConfig,
+  SafetyLayerProof,
   VisualEncodeResponse,
 } from '../types/codec';
 import { SCENE_PRESETS, imageUrlToBase64 } from '../lib/presets';
 import { computeRFLinkMetrics, formatBitrate, formatBytes } from '../lib/rfPhysics';
 import { renderConventionalDegradedCanvas, type DegradedVisualResult } from '../lib/channelDegrader';
+import {
+  computeSafetyLayerProof,
+  encodeDeltaOfflineEdge,
+  encodeVisualOfflineEdge,
+} from '../lib/offlineEdgeEngine';
+import { apiUrl } from '../lib/apiBase';
 
 interface VisualCodecLabProps {
   rfConfig: RFChannelConfig;
@@ -50,7 +60,15 @@ interface VisualCodecLabProps {
     binaryBase64: string;
     magic: 'SL' | 'SD';
     streamSeq?: number;
+    safetyLayer?: SafetyLayerProof;
   }) => void;
+  engineMode: CodecEngineMode;
+  goLiveNonce?: number;
+  stopLiveNonce?: number;
+  onLiveStreamStateChange?: (
+    streaming: boolean,
+    stats: { framesSent: number; liveKbps: number }
+  ) => void;
 }
 
 type VisualMode = 'full' | 'delta';
@@ -65,6 +83,10 @@ export function VisualCodecLab({
   onRecordBenchmark,
   onLiveMetricsChange,
   onSemanticFrameEncoded,
+  engineMode,
+  goLiveNonce = 0,
+  stopLiveNonce = 0,
+  onLiveStreamStateChange,
 }: VisualCodecLabProps) {
   const [mode, setMode] = useState<VisualMode>('full');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(SCENE_PRESETS[0].id);
@@ -80,6 +102,7 @@ export function VisualCodecLab({
   const [viewportMode, setViewportMode] = useState<ViewportMode>('split');
   const [receiverView, setReceiverView] = useState<ReceiverView>('neural');
   const [showOverlay, setShowOverlay] = useState<boolean>(true);
+  const [showSafetyUnderlay, setShowSafetyUnderlay] = useState<boolean>(true);
   const [showCrosshair, setShowCrosshair] = useState<boolean>(false);
   const [wipePercent, setWipePercent] = useState<number>(50);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('entities');
@@ -107,11 +130,48 @@ export function VisualCodecLab({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  // Continuous live camera streaming state (1 / 2 / 4 FPS)
+  const [isLiveStreaming, setIsLiveStreaming] = useState<boolean>(false);
+  const [streamFps, setStreamFps] = useState<1 | 2 | 4>(2);
+  const [streamStats, setStreamStats] = useState<{
+    framesSent: number;
+    totalWireBytes: number;
+    liveKbps: number;
+    avgFrameBytes: number;
+    lastMagic: 'SL' | 'SD' | null;
+  }>({
+    framesSent: 0,
+    totalWireBytes: 0,
+    liveKbps: 0,
+    avgFrameBytes: 0,
+    lastMagic: null,
+  });
+  const liveVideoRef = useRef<HTMLVideoElement | null>(null);
+  const liveStreamRef = useRef<MediaStream | null>(null);
+  const liveIntervalRef = useRef<number | null>(null);
+  const streamBusyRef = useRef<boolean>(false);
+  const prevStreamFrameUrlRef = useRef<string | null>(null);
+  const streamFrameIndexRef = useRef<number>(0);
+  const streamBaseSeqRef = useRef<number>(1);
+  const streamWindowRef = useRef<Array<{ ts: number; bytes: number }>>([]);
+  const rfConfigRef = useRef<RFChannelConfig>(rfConfig);
+  const onSemanticFrameEncodedRef = useRef(onSemanticFrameEncoded);
+
+  useEffect(() => {
+    rfConfigRef.current = rfConfig;
+  }, [rfConfig]);
+
+  useEffect(() => {
+    onSemanticFrameEncodedRef.current = onSemanticFrameEncoded;
+  }, [onSemanticFrameEncoded]);
+
   const convCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const wipeConvCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputBRef = useRef<HTMLInputElement | null>(null);
   const lastTriggerRef = useRef<number>(triggerNonce);
+  const lastGoLiveRef = useRef<number>(goLiveNonce);
+  const lastStopLiveRef = useRef<number>(stopLiveNonce);
 
   const activeSourceUrl = mode === 'delta' ? deltaFrameBUrl : sourceUrl;
 
@@ -181,25 +241,36 @@ export function VisualCodecLab({
 
     try {
       if (mode === 'full') {
-        setEncodeStage('Extracting semantic geometry & entities at edge...');
-        const imgPayload = await imageUrlToBase64(sourceUrl);
-        setEncodeStage('Transmitting compact packet & reconstructing crisp receiver frame...');
-        const resp = await fetch('/api/encode-visual', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: imgPayload.base64,
-            mimeType: imgPayload.mimeType,
-            width: imgPayload.width,
-            height: imgPayload.height,
-            quantizationBits: rfConfig.quantizationBits,
-          }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) {
-          throw new Error(data.error || `Server error (${resp.status})`);
+        let typed: VisualEncodeResponse;
+        if (engineMode === 'offline-edge') {
+          setEncodeStage('Running offline on-device edge detector & safety anomaly scan...');
+          typed = await encodeVisualOfflineEdge(sourceUrl, rfConfig.quantizationBits, true);
+        } else {
+          setEncodeStage('Extracting semantic geometry & entities at edge...');
+          const imgPayload = await imageUrlToBase64(sourceUrl);
+          setEncodeStage('Transmitting compact packet & reconstructing crisp receiver frame...');
+          const resp = await fetch(apiUrl('/api/encode-visual'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageBase64: imgPayload.base64,
+              mimeType: imgPayload.mimeType,
+              width: imgPayload.width,
+              height: imgPayload.height,
+              quantizationBits: rfConfig.quantizationBits,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || `Server error (${resp.status})`);
+          }
+          typed = data as VisualEncodeResponse;
+          typed.engineMode = 'cloud-gemini';
+          typed.safetyLayer = await computeSafetyLayerProof(
+            sourceUrl,
+            typed.packet.entities.map((e) => e.bbox)
+          );
         }
-        const typed = data as VisualEncodeResponse;
         setVisualResult(typed);
         const link = computeRFLinkMetrics(
           rfConfig,
@@ -209,7 +280,7 @@ export function VisualCodecLab({
         );
         onRecordBenchmark({
           mode: 'Visual',
-          sourceName,
+          sourceName: engineMode === 'offline-edge' ? `${sourceName} (Edge)` : sourceName,
           rawBytes: typed.metrics.rawRgbBytes,
           conventionalBytes: typed.metrics.estimatedJpegBytes,
           semanticBytes: typed.metrics.fecProtectedBytes,
@@ -223,34 +294,51 @@ export function VisualCodecLab({
             binaryBase64: typed.binaryBase64,
             magic: 'SL',
             streamSeq: typed.streamSeq,
+            safetyLayer: typed.safetyLayer,
           });
         }
       } else {
-        setEncodeStage('Computing T0 → T1 semantic delta vectors...');
-        const [imgA, imgB] = await Promise.all([
-          imageUrlToBase64(sourceUrl),
-          imageUrlToBase64(deltaFrameBUrl),
-        ]);
-        setEncodeStage('Applying ~120 B delta to receiver state & reconstructing Frame T1...');
-        const resp = await fetch('/api/encode-delta', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            frameABase64: imgA.base64,
-            frameAMimeType: imgA.mimeType,
-            frameBBase64: imgB.base64,
-            frameBMimeType: imgB.mimeType,
-            width: imgB.width,
-            height: imgB.height,
-            quantizationBits: rfConfig.quantizationBits,
-            baseKeyframeSeq: visualResult?.streamSeq,
-          }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) {
-          throw new Error(data.error || `Server error (${resp.status})`);
+        let typed: DeltaEncodeResponse;
+        if (engineMode === 'offline-edge') {
+          setEncodeStage('Computing offline T0 → T1 optical-diff motion delta...');
+          typed = await encodeDeltaOfflineEdge(
+            sourceUrl,
+            deltaFrameBUrl,
+            rfConfig.quantizationBits,
+            visualResult?.streamSeq
+          );
+        } else {
+          setEncodeStage('Computing T0 → T1 semantic delta vectors...');
+          const [imgA, imgB] = await Promise.all([
+            imageUrlToBase64(sourceUrl),
+            imageUrlToBase64(deltaFrameBUrl),
+          ]);
+          setEncodeStage('Applying ~120 B delta to receiver state & reconstructing Frame T1...');
+          const resp = await fetch(apiUrl('/api/encode-delta'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              frameABase64: imgA.base64,
+              frameAMimeType: imgA.mimeType,
+              frameBBase64: imgB.base64,
+              frameBMimeType: imgB.mimeType,
+              width: imgB.width,
+              height: imgB.height,
+              quantizationBits: rfConfig.quantizationBits,
+              baseKeyframeSeq: visualResult?.streamSeq,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || `Server error (${resp.status})`);
+          }
+          typed = data as DeltaEncodeResponse;
+          typed.engineMode = 'cloud-gemini';
+          typed.safetyLayer = await computeSafetyLayerProof(
+            deltaFrameBUrl,
+            typed.deltaPacket.changes.map((c) => c.nextBbox)
+          );
         }
-        const typed = data as DeltaEncodeResponse;
         setDeltaResult(typed);
         const link = computeRFLinkMetrics(
           rfConfig,
@@ -260,7 +348,7 @@ export function VisualCodecLab({
         );
         onRecordBenchmark({
           mode: 'Delta',
-          sourceName: `${sourceName} → ${deltaFrameBName}`,
+          sourceName: `${sourceName} → ${deltaFrameBName}${engineMode === 'offline-edge' ? ' (Edge)' : ''}`,
           rawBytes: typed.metrics.rawFrameBBytes,
           conventionalBytes: typed.metrics.estimatedH264PFrameBytes,
           semanticBytes: typed.metrics.fecProtectedBytes,
@@ -269,11 +357,20 @@ export function VisualCodecLab({
           snrDb: rfConfig.snrDb,
           latencyMs: link.semanticFrameLatencyMs,
         });
+        if (typed.autoBaseKeyframe && onSemanticFrameEncoded) {
+          await onSemanticFrameEncoded({
+            binaryBase64: typed.autoBaseKeyframe.binaryBase64,
+            magic: 'SL',
+            streamSeq: typed.autoBaseKeyframe.streamSeq,
+            safetyLayer: typed.autoBaseKeyframe.safetyLayer,
+          });
+        }
         if (typed.binaryBase64) {
           onSemanticFrameEncoded?.({
             binaryBase64: typed.binaryBase64,
             magic: 'SD',
             streamSeq: typed.deltaPacket.streamSeq,
+            safetyLayer: typed.safetyLayer,
           });
         }
       }
@@ -285,6 +382,7 @@ export function VisualCodecLab({
     }
   }, [
     mode,
+    engineMode,
     sourceUrl,
     deltaFrameBUrl,
     sourceName,
@@ -303,14 +401,253 @@ export function VisualCodecLab({
     }
   }, [triggerNonce, runEncodePipeline]);
 
-  // Stop webcam stream on unmount
+  // Stop webcam & live stream on unmount
   useEffect(() => {
     return () => {
+      if (liveIntervalRef.current) {
+        window.clearInterval(liveIntervalRef.current);
+        liveIntervalRef.current = null;
+      }
+      if (liveStreamRef.current) {
+        liveStreamRef.current.getTracks().forEach((t) => t.stop());
+        liveStreamRef.current = null;
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
   }, []);
+
+  const stopLiveStream = useCallback(() => {
+    if (liveIntervalRef.current) {
+      window.clearInterval(liveIntervalRef.current);
+      liveIntervalRef.current = null;
+    }
+    if (liveStreamRef.current) {
+      liveStreamRef.current.getTracks().forEach((t) => t.stop());
+      liveStreamRef.current = null;
+    }
+    if (liveVideoRef.current) {
+      liveVideoRef.current.srcObject = null;
+    }
+    streamBusyRef.current = false;
+    setIsLiveStreaming(false);
+  }, []);
+
+  const processLiveStreamTick = useCallback(async () => {
+    if (streamBusyRef.current) return;
+    const vid = liveVideoRef.current;
+    if (!vid || vid.readyState < 2 || vid.videoWidth === 0) return;
+
+    streamBusyRef.current = true;
+    try {
+      const vw = Math.min(640, vid.videoWidth || 640);
+      const vh = Math.round((vw * (vid.videoHeight || 360)) / Math.max(1, vid.videoWidth || 640));
+      const canvas = document.createElement('canvas');
+      canvas.width = vw;
+      canvas.height = vh;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(vid, 0, 0, vw, vh);
+      const frameUrl = canvas.toDataURL('image/jpeg', 0.78);
+
+      const frameIdx = streamFrameIndexRef.current;
+      const shouldKeyframe = frameIdx % 12 === 0 || !prevStreamFrameUrlRef.current;
+      const quantBits = rfConfigRef.current.quantizationBits;
+
+      let wireBytes = 0;
+      let magic: 'SL' | 'SD' = 'SL';
+
+      if (shouldKeyframe) {
+        const typed = await encodeVisualOfflineEdge(frameUrl, quantBits, true);
+        wireBytes = typed.metrics.fecProtectedBytes;
+        magic = 'SL';
+        streamBaseSeqRef.current = typed.streamSeq ?? streamBaseSeqRef.current + 1;
+        setMode('full');
+        setSourceUrl(frameUrl);
+        setSourceName(`Live Field Stream (#${frameIdx + 1})`);
+        setSelectedPresetId('custom');
+        setVisualResult(typed);
+        if (typed.binaryBase64) {
+          onSemanticFrameEncodedRef.current?.({
+            binaryBase64: typed.binaryBase64,
+            magic: 'SL',
+            streamSeq: typed.streamSeq,
+            safetyLayer: typed.safetyLayer,
+          });
+        }
+      } else {
+        const prevUrl = prevStreamFrameUrlRef.current!;
+        const typed = await encodeDeltaOfflineEdge(
+          prevUrl,
+          frameUrl,
+          quantBits,
+          streamBaseSeqRef.current
+        );
+        wireBytes = typed.metrics.fecProtectedBytes;
+        magic = 'SD';
+        setMode('delta');
+        setSourceUrl(prevUrl);
+        setSourceName(`Live T0 (#${frameIdx})`);
+        setDeltaFrameBUrl(frameUrl);
+        setDeltaFrameBName(`Live T1 (#${frameIdx + 1})`);
+        setDeltaResult(typed);
+        if (typed.autoBaseKeyframe && onSemanticFrameEncodedRef.current) {
+          await onSemanticFrameEncodedRef.current({
+            binaryBase64: typed.autoBaseKeyframe.binaryBase64,
+            magic: 'SL',
+            streamSeq: typed.autoBaseKeyframe.streamSeq,
+            safetyLayer: typed.autoBaseKeyframe.safetyLayer,
+          });
+        }
+        if (typed.binaryBase64) {
+          onSemanticFrameEncodedRef.current?.({
+            binaryBase64: typed.binaryBase64,
+            magic: 'SD',
+            streamSeq: typed.deltaPacket.streamSeq,
+            safetyLayer: typed.safetyLayer,
+          });
+        }
+      }
+
+      prevStreamFrameUrlRef.current = frameUrl;
+      streamFrameIndexRef.current = frameIdx + 1;
+
+      const now = Date.now();
+      streamWindowRef.current = [
+        ...streamWindowRef.current.filter((item) => now - item.ts <= 4000),
+        { ts: now, bytes: wireBytes },
+      ];
+      const windowBytes = streamWindowRef.current.reduce((acc, item) => acc + item.bytes, 0);
+      const oldestTs = streamWindowRef.current[0]?.ts ?? now;
+      const windowSec = Math.max(1, (now - oldestTs) / 1000 + 1 / Math.max(1, streamFps));
+      const liveKbps = Number(((windowBytes * 8) / windowSec / 1000).toFixed(2));
+
+      setStreamStats((prev) => {
+        const framesSent = prev.framesSent + 1;
+        const totalWireBytes = prev.totalWireBytes + wireBytes;
+        return {
+          framesSent,
+          totalWireBytes,
+          liveKbps,
+          avgFrameBytes: Math.round(totalWireBytes / framesSent),
+          lastMagic: magic,
+        };
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Live camera encoding interrupted.');
+    } finally {
+      streamBusyRef.current = false;
+    }
+  }, [streamFps]);
+
+  // Keep interval cadence synced with selected FPS while live streaming
+  useEffect(() => {
+    if (!isLiveStreaming) return;
+    if (liveIntervalRef.current) {
+      window.clearInterval(liveIntervalRef.current);
+    }
+    const intervalMs = Math.max(250, Math.round(1000 / streamFps));
+    liveIntervalRef.current = window.setInterval(() => {
+      void processLiveStreamTick();
+    }, intervalMs);
+    return () => {
+      if (liveIntervalRef.current) {
+        window.clearInterval(liveIntervalRef.current);
+        liveIntervalRef.current = null;
+      }
+    };
+  }, [isLiveStreaming, streamFps, processLiveStreamTick]);
+
+  const startLiveStream = useCallback(
+    async (existingStream?: MediaStream | null, fallbackToEncode = false) => {
+      setErrorMsg(null);
+      setCameraError(null);
+      try {
+        let mediaStream = existingStream ?? null;
+        if (!mediaStream) {
+          if (!navigator.mediaDevices?.getUserMedia) {
+            throw new Error('Camera API unavailable in this browser.');
+          }
+          mediaStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 640, height: 360, facingMode: 'environment' },
+            audio: false,
+          });
+        }
+        // Transfer ownership from snapshot modal if reused
+        if (existingStream && streamRef.current === existingStream) {
+          streamRef.current = null;
+          setCameraOpen(false);
+        }
+        liveStreamRef.current = mediaStream;
+        prevStreamFrameUrlRef.current = null;
+        streamFrameIndexRef.current = 0;
+        streamWindowRef.current = [];
+        setStreamStats({
+          framesSent: 0,
+          totalWireBytes: 0,
+          liveKbps: 0,
+          avgFrameBytes: 0,
+          lastMagic: null,
+        });
+        setIsLiveStreaming(true);
+
+        // Attach video stream once rendered
+        window.setTimeout(async () => {
+          if (liveVideoRef.current && liveStreamRef.current) {
+            liveVideoRef.current.srcObject = liveStreamRef.current;
+            try {
+              await liveVideoRef.current.play();
+              void processLiveStreamTick();
+            } catch {
+              // Autoplay blocked or stream stopped
+            }
+          }
+        }, 60);
+      } catch {
+        stopLiveStream();
+        if (fallbackToEncode) {
+          setErrorMsg(
+            'No live camera detected — transmitted the active scene frame over Strata automatically instead.'
+          );
+          void runEncodePipeline();
+        } else {
+          setErrorMsg(
+            'Camera access unavailable or denied. Allow camera permission to run Live Field Stream.'
+          );
+        }
+      }
+    },
+    [processLiveStreamTick, stopLiveStream, runEncodePipeline]
+  );
+
+  // Sync autonomous field broadcast status back to App header
+  useEffect(() => {
+    onLiveStreamStateChange?.(isLiveStreaming, {
+      framesSent: streamStats.framesSent,
+      liveKbps: streamStats.liveKbps,
+    });
+  }, [isLiveStreaming, streamStats.framesSent, streamStats.liveKbps, onLiveStreamStateChange]);
+
+  // Respond to One-Tap Go Live trigger from App
+  useEffect(() => {
+    if (goLiveNonce !== lastGoLiveRef.current) {
+      lastGoLiveRef.current = goLiveNonce;
+      if (!isLiveStreaming) {
+        void startLiveStream(null, true);
+      }
+    }
+  }, [goLiveNonce, isLiveStreaming, startLiveStream]);
+
+  // Respond to Stop Live trigger from App
+  useEffect(() => {
+    if (stopLiveNonce !== lastStopLiveRef.current) {
+      lastStopLiveRef.current = stopLiveNonce;
+      if (isLiveStreaming) {
+        stopLiveStream();
+      }
+    }
+  }, [stopLiveNonce, isLiveStreaming, stopLiveStream]);
 
   const openWebcam = async () => {
     setCameraError(null);
@@ -408,9 +745,13 @@ export function VisualCodecLab({
   const handleCopyJson = async () => {
     const payload = mode === 'delta' ? deltaResult?.deltaPacket : visualResult?.packet;
     if (!payload) return;
-    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
-    setCopiedJson(true);
-    setTimeout(() => setCopiedJson(false), 1600);
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedJson(true);
+      setTimeout(() => setCopiedJson(false), 1600);
+    } catch {
+      setErrorMsg('Clipboard unavailable in this browser context. Use Export to download the JSON packet.');
+    }
   };
 
   const handleDownloadPacket = () => {
@@ -576,6 +917,92 @@ export function VisualCodecLab({
               onChange={(e) => handleFileUpload(e, 'B')}
               className="hidden"
             />
+          </div>
+
+          {/* Continuous Live Camera Field Stream (Offline SL/SD over Strata) */}
+          <div
+            className={`rounded border p-3 space-y-2.5 ${
+              isLiveStreaming
+                ? 'border-teal-500 bg-teal-50/50'
+                : 'border-slate-200 bg-slate-50/70'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                <Radio
+                  className={`w-3.5 h-3.5 ${
+                    isLiveStreaming ? 'text-teal-700 animate-pulse' : 'text-slate-500'
+                  }`}
+                />
+                <span>Continuous Field Stream</span>
+              </div>
+              <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded">
+                {([1, 2, 4] as const).map((fps) => (
+                  <button
+                    key={fps}
+                    type="button"
+                    onClick={() => setStreamFps(fps)}
+                    className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors ${
+                      streamFps === fps
+                        ? 'bg-white text-slate-900 font-semibold shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {fps}fps
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {isLiveStreaming && (
+              <div className="space-y-2">
+                <div className="relative aspect-video w-full bg-slate-950 rounded overflow-hidden border border-teal-200">
+                  <video
+                    ref={liveVideoRef}
+                    playsInline
+                    muted
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 bg-rose-600 text-white text-[10px] font-mono font-semibold rounded">
+                    LIVE · {streamFps} FPS
+                  </div>
+                  <div className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 bg-slate-950/80 text-teal-300 text-[10px] font-mono tabular-nums rounded">
+                    {streamStats.liveKbps.toFixed(2)} kbps
+                  </div>
+                </div>
+                <div className="text-[11px] font-mono text-teal-900 tabular-nums flex items-center justify-between">
+                  <span>
+                    {streamStats.framesSent} frames ({streamStats.lastMagic ?? 'SL'})
+                  </span>
+                  <span>avg {streamStats.avgFrameBytes} B/f</span>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => (isLiveStreaming ? stopLiveStream() : void startLiveStream())}
+              className={`w-full flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded transition-colors ${
+                isLiveStreaming
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                  : 'bg-slate-900 hover:bg-slate-800 text-white'
+              }`}
+            >
+              {isLiveStreaming ? (
+                <>
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  Stop Live Stream
+                </>
+              ) : (
+                <>
+                  <Radio className="w-3.5 h-3.5" />
+                  Start Live Stream ({streamFps} FPS)
+                </>
+              )}
+            </button>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Streams continuous offline SL keyframes + SD motion deltas + safety proofs over encrypted Strata.
+            </p>
           </div>
         </div>
 
@@ -754,6 +1181,30 @@ export function VisualCodecLab({
           </div>
         )}
 
+        {isLiveStreaming && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-teal-950 text-teal-50 border border-teal-800 rounded-md text-xs font-mono">
+            <div className="flex items-center gap-2">
+              <span className="inline-block w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+              <span className="font-semibold">LIVE FIELD STREAM</span>
+              <span className="text-teal-300">
+                · {streamFps} FPS · Offline SL/SD · Auto-Strata Dispatch
+              </span>
+            </div>
+            <div className="flex items-center gap-4 tabular-nums">
+              <span>{streamStats.liveKbps.toFixed(2)} kbps</span>
+              <span>{streamStats.framesSent} frames</span>
+              <span>{streamStats.avgFrameBytes} B avg</span>
+              <button
+                type="button"
+                onClick={stopLiveStream}
+                className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded text-[11px] font-sans font-semibold"
+              >
+                Stop
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Primary Transmission Viewport Card */}
         <section className="bg-white border border-slate-200 rounded-md overflow-hidden">
           {/* Viewport Toolbar */}
@@ -818,6 +1269,19 @@ export function VisualCodecLab({
               >
                 <Layers className="w-3.5 h-3.5" />
                 Bounds
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSafetyUnderlay((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium transition-colors whitespace-nowrap ${
+                  showSafetyUnderlay
+                    ? 'border-amber-600 bg-amber-50 text-amber-900'
+                    : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <AlertCircle className="w-3.5 h-3.5" />
+                Safety Layer
               </button>
 
               <button
@@ -901,18 +1365,38 @@ export function VisualCodecLab({
                           {encodeStage || 'Processing semantic wireless frame...'}
                         </p>
                         <p className="text-xs font-mono text-slate-500 mt-1">
-                          Edge Encoder (Gemini) → RF Channel ({rfConfig.snrDb} dB) → Receiver Reconstructor
+                          {engineMode === 'offline-edge'
+                            ? `Offline On-Device Engine (0 Cloud) → RF (${rfConfig.snrDb} dB) → Receiver Decode`
+                            : `Edge Encoder (Gemini) → RF Channel (${rfConfig.snrDb} dB) → Receiver Reconstructor`}
                         </p>
                       </div>
                     ) : receiverImageSrc ? (
                       <>
                         {receiverView === 'neural' ? (
-                          <img
-                            src={receiverImageSrc}
-                            alt="SemantLink reconstructed optical frame"
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover block"
-                          />
+                          <div className="relative w-full h-full">
+                            {showSafetyUnderlay &&
+                              (mode === 'delta'
+                                ? deltaResult?.safetyLayer?.microThumbnailDataUrl
+                                : visualResult?.safetyLayer?.microThumbnailDataUrl) && (
+                                <img
+                                  src={
+                                    mode === 'delta'
+                                      ? deltaResult?.safetyLayer?.microThumbnailDataUrl
+                                      : visualResult?.safetyLayer?.microThumbnailDataUrl
+                                  }
+                                  alt="Safety perceptual micro-thumbnail proof"
+                                  className="absolute inset-0 w-full h-full object-cover opacity-55 blur-[1px]"
+                                />
+                              )}
+                            <img
+                              src={receiverImageSrc}
+                              alt="SemantLink reconstructed optical frame"
+                              referrerPolicy="no-referrer"
+                              className={`relative w-full h-full object-cover block ${
+                                showSafetyUnderlay ? 'opacity-85 mix-blend-multiply' : ''
+                              }`}
+                            />
+                          </div>
                         ) : (
                           <div
                             className="w-full h-full"
@@ -932,6 +1416,48 @@ export function VisualCodecLab({
                             onSelectEntity={setSelectedEntityId}
                           />
                         )}
+                        {showSafetyUnderlay &&
+                          ((mode === 'delta'
+                            ? deltaResult?.safetyLayer?.anomalies
+                            : visualResult?.safetyLayer?.anomalies) ?? []
+                          ).length > 0 && (
+                            <svg
+                              viewBox="0 0 1000 562"
+                              preserveAspectRatio="none"
+                              className="pointer-events-none absolute inset-0 w-full h-full"
+                            >
+                              {(
+                                (mode === 'delta'
+                                  ? deltaResult?.safetyLayer?.anomalies
+                                  : visualResult?.safetyLayer?.anomalies) ?? []
+                              ).map((anom) => (
+                                <g key={anom.id}>
+                                  <rect
+                                    x={anom.bbox[0] * 1000}
+                                    y={anom.bbox[1] * 562}
+                                    width={anom.bbox[2] * 1000}
+                                    height={anom.bbox[3] * 562}
+                                    fill="rgba(245, 158, 11, 0.14)"
+                                    stroke="#d97706"
+                                    strokeWidth="2.5"
+                                    strokeDasharray="6 4"
+                                  />
+                                  <text
+                                    x={anom.bbox[0] * 1000 + 4}
+                                    y={Math.max(14, anom.bbox[1] * 562 - 4)}
+                                    fill="#fef3c7"
+                                    stroke="#92400e"
+                                    strokeWidth="0.6"
+                                    fontSize="11"
+                                    fontFamily="monospace"
+                                    fontWeight="700"
+                                  >
+                                    ANOMALY
+                                  </text>
+                                </g>
+                              ))}
+                            </svg>
+                          )}
                       </>
                     ) : (
                       <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-slate-50">
@@ -971,10 +1497,29 @@ export function VisualCodecLab({
                                 }`
                               : ''}
                         </span>
-                        <span>● CRC-32 Verified</span>
+                        <span>
+                          ● {(mode === 'delta' ? deltaResult?.engineMode : visualResult?.engineMode) === 'offline-edge' ? 'Offline Edge' : 'Cloud'} · CRC-32 OK
+                        </span>
                       </div>
                     )}
                   </div>
+
+                  {(() => {
+                    const safety = mode === 'delta' ? deltaResult?.safetyLayer : visualResult?.safetyLayer;
+                    if (!safety) return null;
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-amber-50/70 border border-amber-200/80 rounded text-[11px] font-mono text-amber-950">
+                        <span>
+                          Safety Micro-Thumb: {safety.microThumbnailBytes} B · Semantic Coverage: {safety.coveragePct}%
+                        </span>
+                        <span className={safety.anomalies.length > 0 ? 'font-semibold text-amber-800' : 'text-teal-800'}>
+                          {safety.anomalies.length > 0
+                            ? `▲ ${safety.anomalies.length} Unclassified Anomaly Region${safety.anomalies.length > 1 ? 's' : ''} Flagged`
+                            : '● Zero Uncovered Anomalies'}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -1376,10 +1921,19 @@ export function VisualCodecLab({
                 <button
                   type="button"
                   disabled={Boolean(cameraError)}
+                  onClick={() => void startLiveStream(streamRef.current)}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded inline-flex items-center gap-1.5"
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  Stream Live ({streamFps} FPS)
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(cameraError)}
                   onClick={captureWebcamFrame}
                   className="px-4 py-2 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 disabled:bg-slate-400 rounded"
                 >
-                  Capture Frame
+                  Capture 1 Frame
                 </button>
               </div>
             </div>

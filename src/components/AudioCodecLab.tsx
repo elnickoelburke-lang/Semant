@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Mic, Square, Play, Pause, RefreshCw, AlertCircle, Volume2, X } from 'lucide-react';
-import type { AudioCodecResponse, RFChannelConfig, VoiceProfile } from '../types/codec';
+import type { AudioCodecResponse, CodecEngineMode, RFChannelConfig, VoiceProfile } from '../types/codec';
 import { AUDIO_PRESETS } from '../lib/presets';
 import { computeRFLinkMetrics, formatBitrate, formatBytes } from '../lib/rfPhysics';
 import { extractAudioPeaksFromBase64, synthesizeNoisyRfAudioBlob } from '../lib/channelDegrader';
+import { encodeAudioOfflineEdge, speakDecodedOfflineSpeech } from '../lib/offlineEdgeEngine';
+import { apiUrl } from '../lib/apiBase';
 
 interface AudioCodecLabProps {
   rfConfig: RFChannelConfig;
@@ -34,9 +36,42 @@ interface AudioCodecLabProps {
     magic: 'SA';
     streamSeq?: number;
   }) => void;
+  engineMode: CodecEngineMode;
 }
 
 const VOICES: VoiceProfile[] = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  0: { transcript: string };
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: ArrayLike<BrowserSpeechRecognitionResult>;
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((ev: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: BrowserSpeechRecognitionCtor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
 
 export function AudioCodecLab({
   rfConfig,
@@ -45,6 +80,7 @@ export function AudioCodecLab({
   onRecordBenchmark,
   onLiveMetricsChange,
   onSemanticFrameEncoded,
+  engineMode,
 }: AudioCodecLabProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(AUDIO_PRESETS[0].id);
   const [scriptText, setScriptText] = useState<string>(AUDIO_PRESETS[0].scriptText);
@@ -53,6 +89,9 @@ export function AudioCodecLab({
 
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [recordSeconds, setRecordSeconds] = useState<number>(0);
+  const [sttActive, setSttActive] = useState<boolean>(false);
+  const [liveTranscript, setLiveTranscript] = useState<string>('');
+  const [sttNotice, setSttNotice] = useState<string | null>(null);
   const [recordedAudio, setRecordedAudio] = useState<{
     base64: string;
     mimeType: string;
@@ -73,6 +112,8 @@ export function AudioCodecLab({
   const [playProgress, setPlayProgress] = useState<number>(0);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const finalTranscriptRef = useRef<string>('');
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
   const recordStartRef = useRef<number>(0);
@@ -130,10 +171,18 @@ export function AudioCodecLab({
     };
   }, [rfConfig.snrDb, rfLink.rawPacketErrorRate]);
 
-  // Cleanup blob URLs and recorder on unmount
+  // Cleanup blob URLs, speech recognizer, and recorder on unmount
   useEffect(() => {
     return () => {
       if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore stop race
+        }
+        recognitionRef.current = null;
+      }
       if (audioElRef.current) audioElRef.current.pause();
     };
   }, []);
@@ -142,6 +191,9 @@ export function AudioCodecLab({
     if (audioElRef.current) {
       audioElRef.current.pause();
       audioElRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
     }
     setPlayingChannel(null);
     setPlayProgress(0);
@@ -157,7 +209,14 @@ export function AudioCodecLab({
     }
 
     stopPlayback();
+    // In Offline Edge mode, speak the decoded SA meaningText with natural local OS/browser TTS
+    if (channel === 'clean' && result?.engineMode === 'offline-edge') {
+      speakDecodedOfflineSpeech(result.packet.meaningText, result.packet.speakingRateWpm);
+    }
     const audio = new Audio(url);
+    if (channel === 'clean' && result?.engineMode === 'offline-edge') {
+      audio.volume = 0.01; // Drive waveform progress bar silently while local speechSynthesis speaks
+    }
     audioElRef.current = audio;
     setPlayingChannel(channel);
     audio.ontimeupdate = () => {
@@ -176,13 +235,26 @@ export function AudioCodecLab({
 
   const startRecording = async () => {
     setErrorMsg(null);
+    setSttNotice(null);
+    setLiveTranscript('');
+    finalTranscriptRef.current = '';
     stopPlayback();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : 'audio/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const supportedMime =
+        typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+          ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t))
+          : undefined;
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+      const effectiveMime = supportedMime || recorder.mimeType || 'audio/webm';
       recordChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) recordChunksRef.current.push(ev.data);
@@ -190,15 +262,15 @@ export function AudioCodecLab({
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const durationSec = Math.max(1, (Date.now() - recordStartRef.current) / 1000);
-        const blob = new Blob(recordChunksRef.current, { type: mimeType });
+        const blob = new Blob(recordChunksRef.current, { type: effectiveMime });
         const blobUrl = URL.createObjectURL(blob);
         const rawBuffer = await blob.arrayBuffer();
         const reader = new FileReader();
         reader.onload = () => {
           if (typeof reader.result === 'string') {
             setRecordedAudio({
-              base64: reader.result.split(',')[1],
-              mimeType: 'audio/webm',
+              base64: reader.result.split(',')[1] || '',
+              mimeType: effectiveMime.split(';')[0] || 'audio/webm',
               durationSec: Number(durationSec.toFixed(1)),
               blobUrl,
               rawBuffer,
@@ -215,6 +287,56 @@ export function AudioCodecLab({
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds(Number(((Date.now() - recordStartRef.current) / 1000).toFixed(1)));
       }, 100);
+
+      // Start local browser SpeechRecognition alongside MediaRecorder for zero-cloud transcription
+      const RecognitionCtor = getSpeechRecognitionCtor();
+      if (RecognitionCtor) {
+        try {
+          const recognition = new RecognitionCtor();
+          recognition.continuous = true;
+          recognition.interimResults = true;
+          recognition.lang = 'en-US';
+          recognition.onresult = (ev) => {
+            let interim = '';
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              const seg = ev.results[i];
+              const text = seg?.[0]?.transcript ?? '';
+              if (seg.isFinal) {
+                finalTranscriptRef.current = `${finalTranscriptRef.current} ${text}`.trim();
+              } else {
+                interim = `${interim} ${text}`.trim();
+              }
+            }
+            const combined = `${finalTranscriptRef.current} ${interim}`.trim();
+            if (combined) {
+              setLiveTranscript(combined);
+              setScriptText(combined);
+            }
+          };
+          recognition.onerror = (ev) => {
+            if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
+              setSttNotice(
+                `Local SpeechRecognition (${ev.error}) unavailable — edit the transcript below before encoding.`
+              );
+            }
+            setSttActive(false);
+          };
+          recognition.onend = () => {
+            setSttActive(false);
+          };
+          recognitionRef.current = recognition;
+          recognition.start();
+          setSttActive(true);
+        } catch {
+          setSttActive(false);
+          setSttNotice('Local SpeechRecognition could not start — edit the transcript manually.');
+        }
+      } else {
+        setSttActive(false);
+        setSttNotice(
+          'This browser does not expose local SpeechRecognition — edit the transcript below before encoding in Offline Edge mode.'
+        );
+      }
     } catch {
       setErrorMsg('Microphone permission was denied or no microphone is available.');
     }
@@ -225,6 +347,15 @@ export function AudioCodecLab({
       window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore stop race
+      }
+      recognitionRef.current = null;
+    }
+    setSttActive(false);
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       recorderRef.current.stop();
     }
@@ -238,33 +369,48 @@ export function AudioCodecLab({
 
     try {
       const useMic = Boolean(recordedAudio);
-      const resp = await fetch('/api/encode-reconstruct-audio', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          useMic && recordedAudio
-            ? {
-                mode: 'mic',
-                audioBase64: recordedAudio.base64,
-                mimeType: recordedAudio.mimeType,
-                durationSec: recordedAudio.durationSec,
-                preferredVoice: voiceName,
-              }
-            : {
-                mode: 'preset',
-                scriptText,
-                presetStyle: styleHint,
-                preferredVoice: voiceName,
-              }
-        ),
-      });
+      let typed: AudioCodecResponse;
 
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || `Audio codec error (${resp.status})`);
+      if (engineMode === 'offline-edge') {
+        const rawText = scriptText.trim() || 'Offline tactical voice dispatch active.';
+        typed = encodeAudioOfflineEdge({
+          text: rawText,
+          voiceName,
+          styleHint,
+          durationSec: useMic && recordedAudio ? recordedAudio.durationSec : undefined,
+          measuredSourceAudioBytes:
+            useMic && recordedAudio ? recordedAudio.rawBuffer.byteLength : null,
+        });
+      } else {
+        const resp = await fetch(apiUrl('/api/encode-reconstruct-audio'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            useMic && recordedAudio
+              ? {
+                  mode: 'mic',
+                  audioBase64: recordedAudio.base64,
+                  mimeType: recordedAudio.mimeType,
+                  durationSec: recordedAudio.durationSec,
+                  preferredVoice: voiceName,
+                }
+              : {
+                  mode: 'preset',
+                  scriptText,
+                  presetStyle: styleHint,
+                  preferredVoice: voiceName,
+                }
+          ),
+        });
+
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data.error || `Audio codec error (${resp.status})`);
+        }
+
+        typed = data as AudioCodecResponse;
+        typed.engineMode = 'cloud-gemini';
       }
-
-      const typed = data as AudioCodecResponse;
       setResult(typed);
 
       // Decode reconstructed studio-clear WAV base64 to Blob + ArrayBuffer
@@ -285,17 +431,22 @@ export function AudioCodecLab({
       });
 
       const [cPeaks, noisyOut] = await Promise.all([
-        extractAudioPeaksFromBase64(typed.reconstructedAudioBase64),
+        extractAudioPeaksFromBase64(typed.reconstructedAudioBase64).catch(() =>
+          Array.from({ length: 140 }, () => 0.2)
+        ),
         synthesizeNoisyRfAudioBlob(
           rfBaselineSourceBuffer.slice(0),
           rfConfig.snrDb,
           computeRFLinkMetrics(rfConfig, typed.metrics.conventionalCodecBytes, typed.metrics.fecProtectedBytes, 1)
             .rawPacketErrorRate
-        ),
+        ).catch(() => ({
+          blobUrl: newCleanUrl,
+          peaks: Array.from({ length: 140 }, () => 0.25),
+        })),
       ]);
       setCleanPeaks(cPeaks);
       setNoisyAudioUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
+        if (prev && prev !== newCleanUrl) URL.revokeObjectURL(prev);
         return noisyOut.blobUrl;
       });
       setNoisyPeaks(noisyOut.peaks);
@@ -338,6 +489,7 @@ export function AudioCodecLab({
     styleHint,
     rfConfig,
     selectedPresetId,
+    engineMode,
     onRecordBenchmark,
     onSemanticFrameEncoded,
   ]);
@@ -422,20 +574,48 @@ export function AudioCodecLab({
                 </button>
               )}
             </div>
+            {isRecording && (
+              <div className="text-xs bg-slate-900 text-slate-100 border border-slate-700 rounded px-3 py-2 space-y-1">
+                <div className="flex items-center justify-between font-mono text-[10px]">
+                  <span className={sttActive ? 'text-teal-300 font-semibold' : 'text-amber-300'}>
+                    {sttActive
+                      ? '● Local Speech-to-Text Active (0 Cloud)'
+                      : 'Recording mic audio...'}
+                  </span>
+                  <span className="text-slate-400">{recordSeconds.toFixed(1)}s</span>
+                </div>
+                <p className="text-xs text-slate-200 leading-snug">
+                  {liveTranscript || 'Speak clearly into your microphone...'}
+                </p>
+              </div>
+            )}
+            {sttNotice && (
+              <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+                {sttNotice}
+              </div>
+            )}
             {recordedAudio && (
               <div className="text-xs font-mono text-teal-700 bg-teal-50/60 border border-teal-200 rounded px-3 py-2">
-                Recorded clip ready ({recordedAudio.durationSec}s) · will transcribe &amp; compress meaning
+                Recorded clip ready ({recordedAudio.durationSec}s) ·{' '}
+                {engineMode === 'offline-edge'
+                  ? 'local transcript ready below for SA binary encode'
+                  : 'will transcribe & compress meaning'}
               </div>
             )}
           </div>
         </div>
 
-        {/* Editable Script & Receiver Voice Profile */}
-        {!recordedAudio && (
+        {/* Editable Script / Local Mic Transcript */}
+        {(!recordedAudio || engineMode === 'offline-edge') && (
           <div className="space-y-3 pt-4 border-t border-slate-200">
-            <label htmlFor="audio-script" className="block text-xs font-semibold text-slate-900">
-              Transmission Utterance
-            </label>
+            <div className="flex items-center justify-between">
+              <label htmlFor="audio-script" className="block text-xs font-semibold text-slate-900">
+                {recordedAudio ? 'Captured Live Mic Transcript' : 'Transmission Utterance'}
+              </label>
+              {recordedAudio && engineMode === 'offline-edge' && (
+                <span className="text-[10px] font-mono text-teal-700">Editable before TX</span>
+              )}
+            </div>
             <textarea
               id="audio-script"
               rows={4}

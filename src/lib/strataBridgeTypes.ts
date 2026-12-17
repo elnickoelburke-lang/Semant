@@ -33,7 +33,6 @@ export interface StrataTransmittedFrameLog {
   fecRecovered: boolean;
   crc32Verified: boolean;
   encrypted: boolean;
-  keyIdHex: string | null;
   remoteSha256Verified: boolean | null;
   roundTripMs: number;
   decodeMs: number;
@@ -50,8 +49,8 @@ export interface StrataBridgeStatus {
   recommendedQuantizationBits: QuantizationBits;
   activePathCount: number;
   encryptionEnabled: boolean;
-  encryptionCipher: 'AES-256-GCM';
-  keyIdHex: string;
+  keyFingerprint: string | null;
+  connectedReceivers: number;
   paths: StrataPathStatus[];
   totals: {
     semanticFramesSent: number;
@@ -60,11 +59,49 @@ export interface StrataBridgeStatus {
     duplicatesDeduped: number;
     fecRecovered: number;
     crcErrors: number;
-    encryptedFramesVerified: number;
     remoteSha256Verified: number;
+    encryptedFramesSent: number;
   };
   recentFrames: StrataTransmittedFrameLog[];
   lastError: string | null;
+}
+
+export interface DecodedReceiverAudioEvent {
+  meaningText: string;
+  urgency: 'routine' | 'elevated' | 'critical';
+  voiceName: string;
+  speakingRateWpm: number;
+  prosodyStyle: string;
+}
+
+export interface StrataLiveBroadcastEvent {
+  eventId: string;
+  cid: string;
+  timestampIso: string;
+  magic: 'SL' | 'SD' | 'SA';
+  streamSeq: number;
+  entry: StrataTransmittedFrameLog;
+  reconstructedSvg?: string;
+  safetyLayer?: {
+    microThumbnailDataUrl: string;
+    microThumbnailBytes: number;
+    anomalies: Array<{
+      id: string;
+      bbox: [number, number, number, number];
+      score: number;
+      reason: string;
+    }>;
+    coveragePct: number;
+  };
+  decodedAudio?: DecodedReceiverAudioEvent;
+}
+
+export interface StrataReceiverInitPayload {
+  cid: string;
+  connectedReceivers: number;
+  status: StrataBridgeStatus;
+  latestVisualEvent: StrataLiveBroadcastEvent | null;
+  recentAudioEvents: StrataLiveBroadcastEvent[];
 }
 
 export interface StrataTransmitResult {

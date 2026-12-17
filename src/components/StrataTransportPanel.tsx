@@ -2,10 +2,15 @@ import React, { useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  Check,
   CheckCircle2,
+  Copy,
   Link2,
+  Lock,
   Play,
   Power,
+  QrCode,
+  Radio,
   RefreshCw,
   ShieldCheck,
   Unlink,
@@ -17,6 +22,7 @@ import type {
   StrataSelfTestResult,
 } from '../lib/strataBridgeTypes';
 import { formatBytes } from '../lib/rfPhysics';
+import type { NativeRadioBondStatus } from '../lib/nativeBondBridge';
 
 interface StrataTransportPanelProps {
   status: StrataBridgeStatus | null;
@@ -35,7 +41,14 @@ interface StrataTransportPanelProps {
   }) => Promise<void>;
   onDisconnect: () => Promise<void>;
   onTogglePath: (slot: 0 | 1 | 2) => Promise<void>;
+  onUpdateEncryption: (enabled: boolean, passphrase?: string) => Promise<void>;
   onRunSelfTest: () => Promise<StrataSelfTestResult | null>;
+  onOpenLiveReceiver?: () => void;
+  onShowPairingQr?: () => void;
+  relayBaseUrl?: string;
+  onChangeRelayBaseUrl?: (url: string) => Promise<void>;
+  isNativeApp?: boolean;
+  nativeRadioStatus?: NativeRadioBondStatus;
   busy: boolean;
   errorMsg: string | null;
 }
@@ -52,15 +65,46 @@ export function StrataTransportPanel({
   onConnect,
   onDisconnect,
   onTogglePath,
+  onUpdateEncryption,
   onRunSelfTest,
+  onOpenLiveReceiver,
+  onShowPairingQr,
+  relayBaseUrl = '',
+  onChangeRelayBaseUrl,
+  isNativeApp = false,
+  nativeRadioStatus,
   busy,
   errorMsg,
 }: StrataTransportPanelProps) {
   const [targetMode, setTargetMode] = useState<StrataBridgeMode>(status?.mode ?? 'local');
   const [strataUrl, setStrataUrl] = useState<string>(status?.strataUrl || '');
+  const [relayInput, setRelayInput] = useState<string>(relayBaseUrl);
   const [joinCid, setJoinCid] = useState<string>('');
   const [joinToken, setJoinToken] = useState<string>('');
+  const [passphraseInput, setPassphraseInput] = useState<string>('');
+  const [copiedReceiverLink, setCopiedReceiverLink] = useState<boolean>(false);
   const [selfTestResult, setSelfTestResult] = useState<StrataSelfTestResult | null>(null);
+
+  const handleCopyReceiverLink = async () => {
+    if (!status?.cid) return;
+    const rawBase = relayBaseUrl || window.location.origin;
+    const normalizedBase = /^https?:\/\//i.test(rawBase) ? rawBase : `https://${rawBase}`;
+    let url: URL;
+    try {
+      url = new URL(normalizedBase);
+    } catch {
+      url = new URL(window.location.origin);
+    }
+    url.searchParams.set('view', 'receiver');
+    url.searchParams.set('cid', status.cid);
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      setCopiedReceiverLink(true);
+      setTimeout(() => setCopiedReceiverLink(false), 1800);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  };
 
   const handleConnectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,6 +168,70 @@ export function StrataTransportPanel({
           </div>
 
           <form onSubmit={handleConnectSubmit} className="space-y-4">
+            {onChangeRelayBaseUrl && (
+              <div className="p-3 rounded border border-slate-200 bg-slate-50/80 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    {isNativeApp
+                      ? 'Android Offline APK — Optional SemantLink Relay URL'
+                      : 'SemantLink Relay Host (optional for Android / Cross-Host Pairing)'}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {relayBaseUrl ? 'Custom Relay' : isNativeApp ? 'Offline Only' : 'Same Origin'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={relayInput}
+                    onChange={(e) => setRelayInput(e.target.value)}
+                    placeholder="https://your-semantlink.run.app or http://192.168.1.50:3000"
+                    className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded focus:outline-none focus:border-sky-700"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void onChangeRelayBaseUrl(relayInput)}
+                    className="px-3 py-1.5 text-xs font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded transition-colors whitespace-nowrap"
+                  >
+                    Save Host
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Offline Edge visual &amp; voice encoding works 100% offline with zero server. Set a
+                  relay URL only when streaming live between two devices from an Android APK.
+                </p>
+                {nativeRadioStatus?.available && (
+                  <div className="pt-2 mt-1 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-semibold ${
+                          nativeRadioStatus.bondedActive
+                            ? 'bg-teal-100 text-teal-900'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {nativeRadioStatus.bondedActive
+                          ? 'DUAL-RADIO BONDED'
+                          : `${nativeRadioStatus.activeRadioCount} RADIO ACTIVE`}
+                      </span>
+                      <span className="text-slate-600">
+                        Wi-Fi: {nativeRadioStatus.wifiAvailable ? 'ON' : 'OFF'} · Cell:{' '}
+                        {nativeRadioStatus.cellularAvailable ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    {nativeRadioStatus.lastWinner && (
+                      <span className="text-teal-800">
+                        Last TX: {nativeRadioStatus.lastWinner.toUpperCase()}
+                        {nativeRadioStatus.lastDualDispatched ? ' (MIRROR)' : ''} ·{' '}
+                        {nativeRadioStatus.lastLatencyMs ?? 0}ms
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -317,22 +425,118 @@ export function StrataTransportPanel({
                   </button>
                 </div>
               </div>
+
+              {/* AES-256-GCM Authenticated Wire Encryption */}
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                  <div>
+                    <div className="text-xs font-medium text-slate-900 inline-flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-teal-700" />
+                      AES-256-GCM Wire Encryption (SE v1)
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {status?.encryptionEnabled
+                        ? `Authenticated 96-bit IV + 128-bit GCM tag · Key ${status.keyFingerprint ?? 'ACTIVE'}`
+                        : 'Plaintext SL/SD/SA frames (CRC-32 integrity only)'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(status?.encryptionEnabled)}
+                    disabled={busy}
+                    onChange={(e) => onUpdateEncryption(e.target.checked)}
+                    className="mt-1 h-4 w-4 accent-teal-700"
+                  />
+                </label>
+
+                {status?.encryptionEnabled && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={passphraseInput}
+                      onChange={(e) => setPassphraseInput(e.target.value)}
+                      placeholder="Set shared tactical passphrase..."
+                      className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-teal-700 focus:bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || passphraseInput.trim().length < 4}
+                      onClick={async () => {
+                        await onUpdateEncryption(true, passphraseInput.trim());
+                        setPassphraseInput('');
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Set Key
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-3">
-            <div className="text-[11px] font-mono text-slate-500">
-              {status?.activePathCount ?? 0}/3 paths · {status?.totals.semanticFramesSent ?? 0} frames sent
+          <div className="pt-2 border-t border-slate-100 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500">
+              <span>
+                {status?.activePathCount ?? 0}/3 paths · {status?.totals.semanticFramesSent ?? 0} frames ·{' '}
+                {status?.totals.encryptedFramesSent ?? 0} enc
+              </span>
+              <span className="text-teal-700 font-semibold">
+                {status?.connectedReceivers ?? 0} live rx
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={handleRunTest}
-              disabled={busy || !status?.connected}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded transition-colors disabled:opacity-50"
-            >
-              <Play className="w-3.5 h-3.5" />
-              Run 3-Frame E2E Self-Test
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onShowPairingQr && (
+                  <button
+                    type="button"
+                    onClick={onShowPairingQr}
+                    disabled={!status?.cid}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded transition-colors disabled:opacity-40"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    Pairing QR
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCopyReceiverLink}
+                  disabled={!status?.cid}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors disabled:opacity-40"
+                >
+                  {copiedReceiverLink ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-teal-700" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      Copy Link
+                    </>
+                  )}
+                </button>
+                {onOpenLiveReceiver && (
+                  <button
+                    type="button"
+                    onClick={onOpenLiveReceiver}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded transition-colors"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    Receiver
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleRunTest}
+                disabled={busy || !status?.connected}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded transition-colors disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Run 4-Check Field E2E
+              </button>
+            </div>
           </div>
         </section>
       </div>
@@ -432,7 +636,9 @@ export function StrataTransportPanel({
                 selfTestResult.ok ? 'text-teal-700' : 'text-rose-700'
               }`}
             >
-              {selfTestResult.ok ? 'ALL 3 CHECKS PASSED' : 'ISSUES DETECTED'}
+              {selfTestResult.ok
+                ? `ALL ${selfTestResult.checks.length} CHECKS PASSED`
+                : 'ISSUES DETECTED'}
             </span>
           </div>
           <div className="divide-y divide-slate-100 border border-slate-100 rounded">
@@ -505,6 +711,7 @@ export function StrataTransportPanel({
                     </td>
                     <td className="px-4 py-2.5 font-sans text-slate-700">
                       <span className="text-teal-700 font-medium">CRC-32 OK</span>
+                      {f.encrypted && <span className="text-teal-800 font-semibold"> · AES-256-GCM</span>}
                       {f.fecRecovered && <span className="text-sky-700 font-medium"> · XOR-FEC</span>}
                       {f.deduped && <span className="text-slate-500"> · Deduped</span>}
                       {f.remoteSha256Verified === true && (
