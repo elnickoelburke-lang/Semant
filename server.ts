@@ -28,6 +28,7 @@ import {
   encodeDeltaFrame,
   encodeVisualFrame,
   hexToBytes,
+  normalizeQuantizationBits,
   peekFrameMagic,
   renderSceneSvg,
   selectAdaptiveQuantization,
@@ -48,6 +49,16 @@ import type {
   WireEnvelopeKind,
 } from './semantlink-v2/packages/semantlink-core/index.ts';
 import { StrataBridgeController } from './src/lib/strataBridgeServer.ts';
+import {
+  INTEGRATION_CONTRACT_VERSION,
+  PLI_MIN_INTERVAL_MS,
+  SEMANTIC_FEC_MAX_BLOCKS,
+  SEMANTIC_STREAM_DEFAULT_ID,
+  SEMANTIC_STREAM_MAX_ID,
+  SEMANTIC_STREAM_MIN_ID,
+  SEMANTIC_WINDOW_MAX_BYTES,
+  SEMANTIC_WINDOW_MAX_FRAMES,
+} from './semantlink-v2/strata-integration/StrataSemanticAdapter.ts';
 import type { StrataBridgeMode, StrataDispatchPolicy } from './src/lib/strataBridgeTypes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -451,8 +462,7 @@ async function startServer() {
         });
       }
 
-      const requestedQuant: QuantizationBits =
-        quantizationBits === 8 || quantizationBits === 16 ? quantizationBits : 12;
+      const requestedQuant: QuantizationBits = normalizeQuantizationBits(quantizationBits);
       const validQuant = selectAdaptiveQuantization(requestedQuant, linkHint);
       const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
       const measuredInputImageBytes = Buffer.byteLength(cleanBase64, 'base64');
@@ -592,8 +602,7 @@ async function startServer() {
         return res.status(500).json({ error: 'GEMINI_API_KEY is not configured. Check Settings > Secrets.' });
       }
 
-      const requestedQuant: QuantizationBits =
-        quantizationBits === 8 || quantizationBits === 16 ? quantizationBits : 12;
+      const requestedQuant: QuantizationBits = normalizeQuantizationBits(quantizationBits);
       const validQuant = selectAdaptiveQuantization(requestedQuant, linkHint);
       const cleanA = frameABase64.includes(',') ? frameABase64.split(',')[1] : frameABase64;
       const cleanB = frameBBase64.includes(',') ? frameBBase64.split(',')[1] : frameBBase64;
@@ -1248,6 +1257,53 @@ Input utterance: "${sourceTranscript}"`,
     req.on('close', () => {
       clearInterval(keepalive);
       sub.unsubscribe();
+    });
+  });
+
+  // Contract v1.1.0 Receiver -> Sender PLI (Picture Loss Indication) backchannel (ticket-authorized + 500ms rate-limited)
+  app.post('/api/strata-bridge/pli', async (req, res) => {
+    const authHeader = String(req.headers.authorization || '');
+    const bearerTicket = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const ticket =
+      bearerTicket ||
+      String(req.headers['x-receiver-ticket'] || '').trim() ||
+      (typeof req.body?.ticket === 'string' ? req.body.ticket.trim() : '');
+    if (!ticket) {
+      return res.status(401).json({ error: 'Missing receiver session ticket for PLI request.' });
+    }
+    const streamId = Number(req.body?.streamId ?? SEMANTIC_STREAM_DEFAULT_ID);
+    const missingBaseSeq = Number(req.body?.missingBaseSeq ?? 0);
+    const lastGoodSeq = Number(req.body?.lastGoodSeq ?? 0);
+    const rawReason = String(req.body?.reason || 'missing-keyframe');
+    const reason =
+      rawReason === 'decode-error' || rawReason === 'late-join' ? rawReason : 'missing-keyframe';
+
+    const result = await strataBridge.handleReceiverPli(ticket, {
+      streamId,
+      missingBaseSeq,
+      lastGoodSeq,
+      reason,
+    });
+    return res.status(result.status).json(result);
+  });
+
+  // Canonical Integration Contract v1.1.0 discovery metadata
+  app.get('/api/strata-bridge/contract', (_req, res) => {
+    return res.json({
+      contractVersion: INTEGRATION_CONTRACT_VERSION,
+      reservedSemanticStreamIds: {
+        min: SEMANTIC_STREAM_MIN_ID,
+        max: SEMANTIC_STREAM_MAX_ID,
+        default: SEMANTIC_STREAM_DEFAULT_ID,
+      },
+      quantizationBitsSupported: [8, 12, 16],
+      seV1HeaderBytes: 32,
+      slidingWindow: {
+        maxFrames: SEMANTIC_WINDOW_MAX_FRAMES,
+        maxBytes: SEMANTIC_WINDOW_MAX_BYTES,
+        maxFecBlocks: SEMANTIC_FEC_MAX_BLOCKS,
+      },
+      pliMinIntervalMs: PLI_MIN_INTERVAL_MS,
     });
   });
 

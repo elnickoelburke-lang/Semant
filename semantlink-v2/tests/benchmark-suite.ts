@@ -232,6 +232,10 @@ function runBenchmarks() {
   // Verify Brain OperationalMode -> Adaptive Quantization mapping
   assert.equal(
     selectAdaptiveQuantization(16, buildStrataLinkHint('normal', 3)),
+    16
+  );
+  assert.equal(
+    selectAdaptiveQuantization(16, buildStrataLinkHint('congested', 2)),
     12
   );
   assert.equal(

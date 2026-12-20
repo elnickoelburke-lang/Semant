@@ -12,6 +12,7 @@ import {
   encodeAudioFrame,
   encodeDeltaFrame,
   encodeVisualFrame,
+  normalizeQuantizationBits,
   renderSceneSvg,
   selectAdaptiveQuantization,
   bytesToHex,
@@ -297,8 +298,14 @@ function testImageQualityAndAdaptiveQuant() {
   assert.ok(noisy.psnrDb > 20 && noisy.psnrDb < 45);
   assert.ok(noisy.ssim > 0.7 && noisy.ssim < 1);
 
+  assert.equal(normalizeQuantizationBits(8), 8);
+  assert.equal(normalizeQuantizationBits(10), 12);
+  assert.equal(normalizeQuantizationBits(12), 12);
+  assert.equal(normalizeQuantizationBits(16), 16);
   assert.equal(selectAdaptiveQuantization(16, { operationalMode: 'degraded' }), 8);
   assert.equal(selectAdaptiveQuantization(16, { operationalMode: 'congested' }), 12);
+  assert.equal(selectAdaptiveQuantization(8, { operationalMode: 'congested', preferredQuantizationBits: 12 }), 8);
+  assert.equal(selectAdaptiveQuantization(16, { operationalMode: 'normal' }), 16);
   assert.equal(selectAdaptiveQuantization(12, { operationalMode: 'normal' }), 12);
 }
 

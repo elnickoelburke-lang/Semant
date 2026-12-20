@@ -234,16 +234,37 @@ interface SemanticFecBlockState {
   reconstructed: boolean;
 }
 
+export function detectSemanticMagic(payload: Uint8Array): 'SL' | 'SD' | 'SA' | 'SE' | null {
+  if (payload.byteLength < 3 || payload[0] !== 0x53) return null;
+  if (payload[1] === 0x4c) return 'SL';
+  if (payload[1] === 0x44) return 'SD';
+  if (payload[1] === 0x41) return 'SA';
+  if (payload[1] === 0x45) return 'SE';
+  return null;
+}
+
+export interface PinnedKeyframeRecord {
+  seq: number;
+  bytes: Uint8Array;
+  receivedAt: number;
+}
+
 /**
- * Reference implementation of Strata's upgraded `semantic-stream` receiver
- * with a sliding window (default 256 frames) and early-FEC baseSeq fix, wired
- * directly into SemantLink v2's SceneStateStore.
+ * Reference implementation of Strata's Contract v1.1.0 `semantic-stream` receiver
+ * with:
+ *  - 256-frame AND 4 MB sliding window
+ *  - Separately pinned latest SL keyframe (never evicted by >255 SD deltas)
+ *  - Co-evicted fecBlocks (<= 64 blocks) & bounded anti-replay seenKeys (<= 12,000)
+ *  - Early-arrival FEC_PARITY baseSeq fix
+ *  - Missing-keyframe PLI signaling for receiver reconnection & keyframe loss recovery
  */
 export class StrataSemanticStreamReceiver {
   private readonly seenKeys = new Set<string>();
   private readonly windowChunks = new Map<number, Uint8Array>();
   private readonly windowOrder: number[] = [];
+  private windowTotalBytes = 0;
   private readonly fecBlocks = new Map<number, SemanticFecBlockState>();
+  private pinnedKeyframe: PinnedKeyframeRecord | null = null;
   readonly sceneStore = new SceneStateStore(64);
   readonly decodedFrames: DecodedFrameResult[] = [];
 
@@ -253,32 +274,128 @@ export class StrataSemanticStreamReceiver {
   replaysRejected = 0;
   crcErrors = 0;
   fecRecoveredShards = 0;
+  pliTriggerCount = 0;
 
   constructor(
     private readonly expectedCidHex: string,
-    private readonly maxWindowFrames = 256
+    private readonly maxWindowFrames = 256,
+    private readonly maxWindowBytes = 4 * 1024 * 1024,
+    private readonly maxFecBlocks = 64,
+    private readonly maxSeenKeys = 12000
   ) {}
 
-  private deliverBinarySemanticPayload(seq: number, payload: Uint8Array): void {
+  public getPinnedKeyframe(): PinnedKeyframeRecord | null {
+    return this.pinnedKeyframe
+      ? {
+          seq: this.pinnedKeyframe.seq,
+          bytes: new Uint8Array(this.pinnedKeyframe.bytes),
+          receivedAt: this.pinnedKeyframe.receivedAt,
+        }
+      : null;
+  }
+
+  public getWindowStats(): {
+    framesInWindow: number;
+    bytesInWindow: number;
+    activeFecBlocks: number;
+    seenKeysCount: number;
+    pinnedKeyframeSeq: number | null;
+  } {
+    return {
+      framesInWindow: this.windowChunks.size,
+      bytesInWindow: this.windowTotalBytes,
+      activeFecBlocks: this.fecBlocks.size,
+      seenKeysCount: this.seenKeys.size,
+      pinnedKeyframeSeq: this.pinnedKeyframe?.seq ?? null,
+    };
+  }
+
+  /**
+   * Bootstraps a newly joined or reconnected SceneStateStore directly from the
+   * pinned SL keyframe (even after >255 consecutive SD deltas evicted the original
+   * sequence slot from the sliding window).
+   */
+  public bootstrapStoreFromPinnedKeyframe(targetStore: SceneStateStore): SceneState | null {
+    if (!this.pinnedKeyframe) return null;
+    const decoded = decodeSemanticFrame(this.pinnedKeyframe.bytes, 'raw');
+    if (decoded.magic !== 'SL') return null;
+    return targetStore.applyDecodedKeyframe(decoded.frame);
+  }
+
+  private pruneFecBlocks(): void {
+    const oldestWindowSeq = this.windowOrder.length > 0 ? this.windowOrder[0] : 0;
+    for (const [blockId, blk] of this.fecBlocks.entries()) {
+      if (blk.reconstructed || (blk.baseSeqConfirmedFromData && blk.baseSeq + blk.k < oldestWindowSeq)) {
+        this.fecBlocks.delete(blockId);
+      }
+    }
+    while (this.fecBlocks.size > this.maxFecBlocks) {
+      const oldestKey = this.fecBlocks.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.fecBlocks.delete(oldestKey);
+    }
+  }
+
+  private deliverBinarySemanticPayload(
+    seq: number,
+    payload: Uint8Array
+  ): { needsPli?: { missingBaseSeq: number; reason: 'missing-keyframe' } } {
     const exact = new Uint8Array(payload);
-    if (!this.windowChunks.has(seq)) {
+    const existing = this.windowChunks.get(seq);
+    if (existing) {
+      this.windowTotalBytes -= existing.byteLength;
+    } else {
       this.windowOrder.push(seq);
     }
     this.windowChunks.set(seq, exact);
-    while (this.windowOrder.length > this.maxWindowFrames) {
+    this.windowTotalBytes += exact.byteLength;
+
+    while (
+      this.windowOrder.length > this.maxWindowFrames ||
+      (this.windowOrder.length > 1 && this.windowTotalBytes > this.maxWindowBytes)
+    ) {
       const oldest = this.windowOrder.shift();
       if (oldest !== undefined) {
-        this.windowChunks.delete(oldest);
+        const removed = this.windowChunks.get(oldest);
+        if (removed) {
+          this.windowTotalBytes -= removed.byteLength;
+          this.windowChunks.delete(oldest);
+        }
       }
     }
 
     const decoded = decodeSemanticFrame(exact, 'raw');
     this.decodedFrames.push(decoded);
     if (decoded.magic === 'SL') {
+      this.pinnedKeyframe = {
+        seq,
+        bytes: new Uint8Array(exact),
+        receivedAt: Date.now(),
+      };
       this.sceneStore.applyDecodedKeyframe(decoded.frame);
     } else if (decoded.magic === 'SD') {
-      this.sceneStore.applyDecodedDelta(decoded.frame);
+      try {
+        this.sceneStore.applyDecodedDelta(decoded.frame);
+      } catch (err) {
+        // Re-bootstrap from pinned SL keyframe if SceneStateStore evicted base keyframe after >64 states
+        if (
+          this.pinnedKeyframe &&
+          this.bootstrapStoreFromPinnedKeyframe(this.sceneStore) &&
+          this.sceneStore.getState(decoded.frame.baseKeyframeSeq)
+        ) {
+          this.sceneStore.applyDecodedDelta(decoded.frame);
+          return {};
+        }
+        this.pliTriggerCount += 1;
+        return {
+          needsPli: {
+            missingBaseSeq: decoded.frame.baseKeyframeSeq,
+            reason: 'missing-keyframe',
+          },
+        };
+      }
     }
+    return {};
   }
 
   ingestStrataFrame(rawFrame: Uint8Array): {
@@ -286,6 +403,7 @@ export class StrataSemanticStreamReceiver {
     duplicate?: boolean;
     replayed?: boolean;
     fecRecoveredSeq?: number | null;
+    needsPli?: { missingBaseSeq: number; reason: 'missing-keyframe' };
     error?: string;
   } {
     const parsed = decodeStrataFrame(rawFrame);
@@ -307,9 +425,15 @@ export class StrataSemanticStreamReceiver {
       return { ok: false, replayed: true, error: 'Replay rejected' };
     }
     this.seenKeys.add(replayKey);
+    while (this.seenKeys.size > this.maxSeenKeys) {
+      const oldestKey = this.seenKeys.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.seenKeys.delete(oldestKey);
+    }
 
     let duplicate = false;
     let fecRecoveredSeq: number | null = null;
+    let needsPli: { missingBaseSeq: number; reason: 'missing-keyframe' } | undefined;
 
     if (parsed.type === StrataFrameType.DATA || parsed.type === StrataFrameType.MIRROR_DUP) {
       const exactBytes = parsed.payload.subarray(0, parsed.originalLen);
@@ -317,7 +441,8 @@ export class StrataSemanticStreamReceiver {
         duplicate = true;
         this.duplicatesDeduped += 1;
       } else {
-        this.deliverBinarySemanticPayload(parsed.globalSeq, exactBytes);
+        const delivery = this.deliverBinarySemanticPayload(parsed.globalSeq, exactBytes);
+        needsPli = delivery.needsPli;
       }
 
       if (parsed.fecK >= 2 && parsed.fecK <= 16 && parsed.shardIndex < parsed.fecK) {
@@ -344,7 +469,10 @@ export class StrataSemanticStreamReceiver {
             data: new Uint8Array(exactBytes),
           });
         }
-        fecRecoveredSeq = this.attemptRecovery(block);
+        const rec = this.attemptRecovery(block);
+        fecRecoveredSeq = rec.fecRecoveredSeq;
+        if (!needsPli && rec.needsPli) needsPli = rec.needsPli;
+        this.pruneFecBlocks();
       }
     } else if (parsed.type === StrataFrameType.FEC_PARITY) {
       if (parsed.fecK >= 2 && parsed.fecK <= 16) {
@@ -361,17 +489,28 @@ export class StrataSemanticStreamReceiver {
           this.fecBlocks.set(parsed.blockId, block);
         }
         block.parity = new Uint8Array(parsed.payload);
-        fecRecoveredSeq = this.attemptRecovery(block);
+        const rec = this.attemptRecovery(block);
+        fecRecoveredSeq = rec.fecRecoveredSeq;
+        if (!needsPli && rec.needsPli) needsPli = rec.needsPli;
+        this.pruneFecBlocks();
       }
     }
 
+    if (needsPli) {
+      return { ok: false, duplicate, fecRecoveredSeq, needsPli, error: 'Missing base keyframe (PLI required)' };
+    }
     return { ok: true, duplicate, fecRecoveredSeq };
   }
 
-  private attemptRecovery(block: SemanticFecBlockState): number | null {
-    if (block.reconstructed || !block.baseSeqConfirmedFromData) return null;
+  private attemptRecovery(block: SemanticFecBlockState): {
+    fecRecoveredSeq: number | null;
+    needsPli?: { missingBaseSeq: number; reason: 'missing-keyframe' };
+  } {
+    if (block.reconstructed || !block.baseSeqConfirmedFromData) {
+      return { fecRecoveredSeq: null };
+    }
     const recovered = tryReconstructMissingShard(block.k, block.dataShards, block.parity);
-    if (!recovered) return null;
+    if (!recovered) return { fecRecoveredSeq: null };
 
     const missingSeq = block.baseSeq + recovered.shardIndex;
     block.reconstructed = true;
@@ -382,10 +521,10 @@ export class StrataSemanticStreamReceiver {
 
     if (!this.windowChunks.has(missingSeq)) {
       this.fecRecoveredShards += 1;
-      this.deliverBinarySemanticPayload(missingSeq, recovered.data);
-      return missingSeq;
+      const delivery = this.deliverBinarySemanticPayload(missingSeq, recovered.data);
+      return { fecRecoveredSeq: missingSeq, needsPli: delivery.needsPli };
     }
-    return null;
+    return { fecRecoveredSeq: null };
   }
 }
 

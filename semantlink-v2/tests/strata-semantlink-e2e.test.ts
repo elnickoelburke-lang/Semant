@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
+  SceneStateStore,
+  decodeSemanticFrame,
   encodeAudioFrame,
   encodeDeltaFrame,
   encodeVisualFrame,
+  hexToBytes,
   renderSceneSvg,
+  selectAdaptiveQuantization,
 } from '../packages/semantlink-core/index.ts';
 import type { AudioFrameV2, SceneState, VisualDeltaV2 } from '../packages/semantlink-core/index.ts';
 import {
@@ -12,9 +19,20 @@ import {
   StrataPathSlot,
   StrataSemanticStreamReceiver,
   buildMirroredSemanticStrataFrames,
+  detectSemanticMagic,
   encodeStrataFecBlock,
   encodeStrataFrame,
 } from '../strata-integration/strataWireCompat.ts';
+import {
+  INTEGRATION_CONTRACT_VERSION,
+  SEMANTIC_FEC_MAX_BLOCKS,
+  SEMANTIC_STREAM_DEFAULT_ID,
+  buildStrataLinkHint,
+  isValidSemanticStreamId,
+} from '../strata-integration/StrataSemanticAdapter.ts';
+import type { GoldenFixturesBundle } from '../strata-integration/golden-fixtures.ts';
+import { decryptWirePayload } from '../../src/lib/wireCrypto.ts';
+import { StrataBridgeController } from '../../src/lib/strataBridgeServer.ts';
 
 const TEST_CID = 'a1b2c3d4e5f60718';
 
@@ -248,7 +266,278 @@ function testSlidingWindowContinuousStream() {
   assert.equal(receiver.totalFramesIn, 1500);
 }
 
-testMirrorDupRecoveryZeroLossLatency();
-testXorFecOutOfOrderRecoveryOnDeltaBurst();
-testSlidingWindowContinuousStream();
-console.log('ALL STRATA <-> SEMANTLINK-V2 E2E INTEGRATION TESTS PASSED (3 suites)');
+function testPinnedKeyframeSurvives300DeltasAndReconnection() {
+  const receiver = new StrataSemanticStreamReceiver(TEST_CID, 256);
+
+  // Deliver SL keyframe seq=1
+  const key = sampleKeyScene();
+  const keyBytes = encodeVisualFrame(key).payloadBytes;
+  const keyFrame = encodeStrataFrame({
+    type: StrataFrameType.DATA,
+    pathSlot: StrataPathSlot.WS_PRIMARY,
+    cidHex: TEST_CID,
+    streamId: SEMANTIC_STREAM_DEFAULT_ID,
+    globalSeq: 1,
+    blockId: 0,
+    fecK: 1,
+    shardIndex: 0,
+    payload: keyBytes,
+  });
+  assert.equal(receiver.ingestStrataFrame(keyFrame).ok, true);
+
+  // Send 300 consecutive SD deltas (> 256-frame sliding window) with FEC blocks
+  for (let i = 1; i <= 300; i++) {
+    const seq = i + 1;
+    const delta: VisualDeltaV2 = {
+      streamSeq: seq,
+      baseKeyframeSeq: 1,
+      quantizationBits: 12,
+      unchangedAreaPct: 93,
+      lightingShiftKelvin: 0,
+      cameraPan: [0, 0],
+      ops: [
+        {
+          entityId: 1,
+          action: 'moved',
+          category: 'vehicle',
+          priority: 'critical',
+          nextBbox: [0.32 + (i % 20) * 0.01, 0.54, 0.14, 0.1],
+          headingDeg: (45 + i) % 360,
+          velocity: [0.1, -0.1],
+          primaryColor: '#ef4444',
+          secondaryColor: '#f8fafc',
+          confidence: 0.96,
+          label: '',
+        },
+      ],
+    };
+    const sdBytes = encodeDeltaFrame(delta).payloadBytes;
+    const frame = encodeStrataFrame({
+      type: StrataFrameType.DATA,
+      pathSlot: (i % 3) as 0 | 1 | 2,
+      cidHex: TEST_CID,
+      streamId: SEMANTIC_STREAM_DEFAULT_ID,
+      globalSeq: seq,
+      blockId: 100 + Math.floor(i / 2),
+      fecK: 2,
+      shardIndex: i % 2,
+      payload: sdBytes,
+    });
+    const res = receiver.ingestStrataFrame(frame);
+    assert.equal(res.ok, true, `Delta #${i} (seq=${seq}) failed: ${res.error}`);
+  }
+
+  const stats = receiver.getWindowStats();
+  assert.equal(stats.framesInWindow, 256, 'Sliding window must remain capped at 256 frames');
+  assert.ok(
+    stats.activeFecBlocks <= SEMANTIC_FEC_MAX_BLOCKS,
+    `fecBlocks must remain bounded <= ${SEMANTIC_FEC_MAX_BLOCKS}, got ${stats.activeFecBlocks}`
+  );
+  assert.equal(stats.pinnedKeyframeSeq, 1, 'Base SL keyframe must stay pinned after 300 deltas');
+
+  // Simulate late-joining / reconnecting Device 2 bootstrapping from the pinned SL keyframe
+  const reconnectedStore = new SceneStateStore(32);
+  const bootstrapped = receiver.bootstrapStoreFromPinnedKeyframe(reconnectedStore);
+  assert.ok(bootstrapped, 'Reconnected receiver must bootstrap from pinned SL keyframe');
+  const latestDelta = encodeDeltaFrame({
+    streamSeq: 302,
+    baseKeyframeSeq: 1,
+    quantizationBits: 12,
+    unchangedAreaPct: 95,
+    lightingShiftKelvin: 0,
+    cameraPan: [0, 0],
+    ops: [
+      {
+        entityId: 1,
+        action: 'moved',
+        category: 'vehicle',
+        priority: 'critical',
+        nextBbox: [0.45, 0.5, 0.14, 0.1],
+        headingDeg: 60,
+        velocity: [0.12, -0.1],
+        primaryColor: '#ef4444',
+        secondaryColor: '#f8fafc',
+        confidence: 0.98,
+        label: '',
+      },
+    ],
+  }).payloadBytes;
+  const decodedLatest = decodeSemanticFrame(latestDelta, 'raw');
+  assert.equal(decodedLatest.magic, 'SD');
+  if (decodedLatest.magic === 'SD') {
+    const recoveredState = reconnectedStore.applyDecodedDelta(decodedLatest.frame);
+    assert.ok(renderSceneSvg(recoveredState).includes('<svg'));
+  }
+}
+
+async function testKeyframeLossPliRecoveryAndSecurity() {
+  const receiver = new StrataSemanticStreamReceiver(TEST_CID, 256);
+
+  // Drop SL keyframe completely; deliver SD delta directly -> must trigger PLI signal
+  const orphanDelta: VisualDeltaV2 = {
+    streamSeq: 50,
+    baseKeyframeSeq: 49,
+    quantizationBits: 12,
+    unchangedAreaPct: 90,
+    lightingShiftKelvin: 0,
+    cameraPan: [0, 0],
+    ops: [
+      {
+        entityId: 1,
+        action: 'moved',
+        category: 'vehicle',
+        priority: 'critical',
+        nextBbox: [0.4, 0.5, 0.14, 0.1],
+        headingDeg: 45,
+        velocity: [0.1, -0.1],
+        primaryColor: '#ef4444',
+        secondaryColor: '#f8fafc',
+        confidence: 0.95,
+        label: 'Convoy Lead',
+      },
+    ],
+  };
+  const sdFrame = encodeStrataFrame({
+    type: StrataFrameType.DATA,
+    pathSlot: StrataPathSlot.WS_PRIMARY,
+    cidHex: TEST_CID,
+    streamId: SEMANTIC_STREAM_DEFAULT_ID,
+    globalSeq: 50,
+    blockId: 0,
+    fecK: 1,
+    shardIndex: 0,
+    payload: encodeDeltaFrame(orphanDelta).payloadBytes,
+  });
+  const orphanRes = receiver.ingestStrataFrame(sdFrame);
+  assert.equal(orphanRes.ok, false);
+  assert.equal(orphanRes.needsPli?.missingBaseSeq, 49);
+  assert.equal(orphanRes.needsPli?.reason, 'missing-keyframe');
+
+  // Now test StrataBridgeController PLI authorization, stream-ID range enforcement, and 500ms rate limit
+  const bridge = new StrataBridgeController();
+  const status = bridge.getStatus();
+  assert.equal(status.contractVersion, INTEGRATION_CONTRACT_VERSION);
+  assert.ok(status.cid);
+
+  // Seed a real SL keyframe so PLI can retransmit it
+  const slBytes = encodeVisualFrame({ ...sampleKeyScene(), streamSeq: 49 }).payloadBytes;
+  await bridge.transmitSemanticPayload({
+    rawOrEnvelopedBytes: slBytes,
+    envelope: 'raw',
+    policy: 'mirror',
+    streamSeq: 49,
+  });
+
+  // Unauthorized PLI rejected (401)
+  const unauthPli = await bridge.handleReceiverPli('forged-ticket', {
+    streamId: 2,
+    missingBaseSeq: 49,
+    lastGoodSeq: 48,
+    reason: 'missing-keyframe',
+  });
+  assert.equal(unauthPli.ok, false);
+  assert.equal(unauthPli.status, 401);
+
+  const issued = bridge.issueReceiverTicket(status.cid!);
+
+  // Out-of-range streamId rejected (400) — enforces reserved 2..9 range
+  assert.equal(isValidSemanticStreamId(1), false);
+  assert.equal(isValidSemanticStreamId(10), false);
+  assert.equal(isValidSemanticStreamId(2), true);
+  assert.equal(isValidSemanticStreamId(9), true);
+  const badStreamPli = await bridge.handleReceiverPli(issued.ticket, {
+    streamId: 10,
+    missingBaseSeq: 49,
+    lastGoodSeq: 48,
+    reason: 'missing-keyframe',
+  });
+  assert.equal(badStreamPli.ok, false);
+  assert.equal(badStreamPli.status, 400);
+
+  // Valid authorized PLI succeeds & retransmits pinned keyframe seq=49
+  const goodPli = await bridge.handleReceiverPli(issued.ticket, {
+    streamId: 2,
+    missingBaseSeq: 49,
+    lastGoodSeq: 48,
+    reason: 'missing-keyframe',
+  });
+  assert.equal(goodPli.ok, true);
+  assert.equal(goodPli.status, 200);
+  assert.equal(goodPli.retransmittedKeyframeSeq, 49);
+
+  // Immediate flood within 500ms is rate-limited (429)
+  const floodPli = await bridge.handleReceiverPli(issued.ticket, {
+    streamId: 2,
+    missingBaseSeq: 49,
+    lastGoodSeq: 48,
+    reason: 'missing-keyframe',
+  });
+  assert.equal(floodPli.ok, false);
+  assert.equal(floodPli.status, 429);
+}
+
+function testGoldenFixturesAndAdaptiveReencode() {
+  const fixturePath = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname),
+    '../strata-integration/golden-fixtures.json'
+  );
+  const bundle = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as GoldenFixturesBundle;
+  assert.equal(bundle.contractVersion, INTEGRATION_CONTRACT_VERSION);
+  assert.equal(bundle.seV1HeaderSpec.totalHeaderBytes, 32);
+  assert.equal(bundle.vectors.length, 6);
+
+  const sha256 = (b: Uint8Array) => crypto.createHash('sha256').update(b).digest('hex');
+
+  for (const vec of bundle.vectors) {
+    const raw = hexToBytes(vec.payloadHex);
+    assert.equal(raw.byteLength, vec.payloadBytes);
+    assert.equal(sha256(raw), vec.payloadSha256);
+    assert.equal(detectSemanticMagic(raw), vec.magic);
+
+    if (vec.magic === 'SE') {
+      assert.equal(raw[0], 0x53);
+      assert.equal(raw[1], 0x45);
+      assert.equal(raw[2], 1);
+      assert.equal(raw[3], 1);
+      const decrypted = decryptWirePayload(raw, vec.expected.passphrase!, bundle.testCidHex);
+      assert.equal(detectSemanticMagic(decrypted), 'SL');
+      assert.equal(sha256(decrypted), vec.expected.innerPayloadSha256);
+    }
+  }
+
+  // Verify genuine adaptive re-encoding changes actual binary wire size & header bits: 16 -> 12 -> 8
+  const qNormal = selectAdaptiveQuantization(16, buildStrataLinkHint('normal', 3));
+  const qCongested = selectAdaptiveQuantization(16, buildStrataLinkHint('congested', 2));
+  const qDegraded = selectAdaptiveQuantization(16, buildStrataLinkHint('degraded', 1));
+  assert.equal(qNormal, 16);
+  assert.equal(qCongested, 12);
+  assert.equal(qDegraded, 8);
+
+  const enc16 = encodeVisualFrame({ ...sampleKeyScene(), quantizationBits: qNormal });
+  const enc12 = encodeVisualFrame({ ...sampleKeyScene(), quantizationBits: qCongested });
+  const enc8 = encodeVisualFrame({ ...sampleKeyScene(), quantizationBits: qDegraded });
+  assert.ok(enc8.payloadBytes.byteLength < enc12.payloadBytes.byteLength);
+  assert.ok(enc12.payloadBytes.byteLength < enc16.payloadBytes.byteLength);
+
+  const dec8 = decodeSemanticFrame(enc8.payloadBytes, 'raw');
+  const dec12 = decodeSemanticFrame(enc12.payloadBytes, 'raw');
+  const dec16 = decodeSemanticFrame(enc16.payloadBytes, 'raw');
+  assert.equal(dec8.magic === 'SL' && dec8.frame.quantizationBits, 8);
+  assert.equal(dec12.magic === 'SL' && dec12.frame.quantizationBits, 12);
+  assert.equal(dec16.magic === 'SL' && dec16.frame.quantizationBits, 16);
+}
+
+async function runAllE2eSuites() {
+  testMirrorDupRecoveryZeroLossLatency();
+  testXorFecOutOfOrderRecoveryOnDeltaBurst();
+  testSlidingWindowContinuousStream();
+  testPinnedKeyframeSurvives300DeltasAndReconnection();
+  await testKeyframeLossPliRecoveryAndSecurity();
+  testGoldenFixturesAndAdaptiveReencode();
+  console.log('ALL STRATA <-> SEMANTLINK-V2 E2E INTEGRATION TESTS PASSED (6 suites)');
+}
+
+runAllE2eSuites().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -31,6 +31,8 @@ import {
   encodeVisualOfflineEdge,
 } from '../lib/offlineEdgeEngine';
 import { apiUrl } from '../lib/apiBase';
+import type { StrataLinkHint } from '../lib/strataBridgeTypes';
+import { selectAdaptiveQuantization } from '../../semantlink-v2/packages/semantlink-core/codec';
 
 interface VisualCodecLabProps {
   rfConfig: RFChannelConfig;
@@ -69,6 +71,7 @@ interface VisualCodecLabProps {
     streaming: boolean,
     stats: { framesSent: number; liveKbps: number }
   ) => void;
+  strataLinkHint?: StrataLinkHint;
 }
 
 type VisualMode = 'full' | 'delta';
@@ -87,6 +90,7 @@ export function VisualCodecLab({
   goLiveNonce = 0,
   stopLiveNonce = 0,
   onLiveStreamStateChange,
+  strataLinkHint,
 }: VisualCodecLabProps) {
   const [mode, setMode] = useState<VisualMode>('full');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(SCENE_PRESETS[0].id);
@@ -155,11 +159,17 @@ export function VisualCodecLab({
   const streamBaseSeqRef = useRef<number>(1);
   const streamWindowRef = useRef<Array<{ ts: number; bytes: number }>>([]);
   const rfConfigRef = useRef<RFChannelConfig>(rfConfig);
+  const strataLinkHintRef = useRef<StrataLinkHint | undefined>(strataLinkHint);
+  const lastEncodedQuantRef = useRef<QuantizationBits | null>(null);
   const onSemanticFrameEncodedRef = useRef(onSemanticFrameEncoded);
 
   useEffect(() => {
     rfConfigRef.current = rfConfig;
   }, [rfConfig]);
+
+  useEffect(() => {
+    strataLinkHintRef.current = strataLinkHint;
+  }, [strataLinkHint]);
 
   useEffect(() => {
     onSemanticFrameEncodedRef.current = onSemanticFrameEncoded;
@@ -240,11 +250,16 @@ export function VisualCodecLab({
     setSelectedEntityId(null);
 
     try {
+      const effectiveQuant = selectAdaptiveQuantization(
+        rfConfig.quantizationBits,
+        strataLinkHint
+      );
+      lastEncodedQuantRef.current = effectiveQuant;
       if (mode === 'full') {
         let typed: VisualEncodeResponse;
         if (engineMode === 'offline-edge') {
           setEncodeStage('Running offline on-device edge detector & safety anomaly scan...');
-          typed = await encodeVisualOfflineEdge(sourceUrl, rfConfig.quantizationBits, true);
+          typed = await encodeVisualOfflineEdge(sourceUrl, effectiveQuant, true);
         } else {
           setEncodeStage('Extracting semantic geometry & entities at edge...');
           const imgPayload = await imageUrlToBase64(sourceUrl);
@@ -258,6 +273,7 @@ export function VisualCodecLab({
               width: imgPayload.width,
               height: imgPayload.height,
               quantizationBits: rfConfig.quantizationBits,
+              linkHint: strataLinkHint,
             }),
           });
           const data = await resp.json();
@@ -304,7 +320,7 @@ export function VisualCodecLab({
           typed = await encodeDeltaOfflineEdge(
             sourceUrl,
             deltaFrameBUrl,
-            rfConfig.quantizationBits,
+            effectiveQuant,
             visualResult?.streamSeq
           );
         } else {
@@ -326,6 +342,7 @@ export function VisualCodecLab({
               height: imgB.height,
               quantizationBits: rfConfig.quantizationBits,
               baseKeyframeSeq: visualResult?.streamSeq,
+              linkHint: strataLinkHint,
             }),
           });
           const data = await resp.json();
@@ -388,6 +405,7 @@ export function VisualCodecLab({
     sourceName,
     deltaFrameBName,
     rfConfig,
+    strataLinkHint,
     visualResult?.streamSeq,
     onRecordBenchmark,
     onSemanticFrameEncoded,
@@ -400,6 +418,22 @@ export function VisualCodecLab({
       runEncodePipeline();
     }
   }, [triggerNonce, runEncodePipeline]);
+
+  // Safeguard #4: Actually re-encode active scene when live Strata telemetry changes quantization ceiling
+  const liveEffectiveQuant = selectAdaptiveQuantization(
+    rfConfig.quantizationBits,
+    strataLinkHint
+  );
+  useEffect(() => {
+    if (!strataLinkHint) return;
+    if (lastEncodedQuantRef.current === null) return;
+    if (lastEncodedQuantRef.current === liveEffectiveQuant) return;
+    if (isEncoding || isLiveStreaming) return;
+    const timer = window.setTimeout(() => {
+      void runEncodePipeline();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [liveEffectiveQuant, strataLinkHint, isEncoding, isLiveStreaming, runEncodePipeline]);
 
   // Stop webcam & live stream on unmount
   useEffect(() => {
@@ -453,7 +487,10 @@ export function VisualCodecLab({
 
       const frameIdx = streamFrameIndexRef.current;
       const shouldKeyframe = frameIdx % 12 === 0 || !prevStreamFrameUrlRef.current;
-      const quantBits = rfConfigRef.current.quantizationBits;
+      const quantBits = selectAdaptiveQuantization(
+        rfConfigRef.current.quantizationBits,
+        strataLinkHintRef.current
+      );
 
       let wireBytes = 0;
       let magic: 'SL' | 'SD' = 'SL';

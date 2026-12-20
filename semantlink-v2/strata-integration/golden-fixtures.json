@@ -1,0 +1,153 @@
+{
+  "contractVersion": "1.1.0",
+  "testCidHex": "a1b2c3d4e5f60718",
+  "streamId": 2,
+  "seV1HeaderSpec": {
+    "totalHeaderBytes": 32,
+    "magicHex": "5345",
+    "version": 1,
+    "cipherSuite": 1,
+    "ivBytes": 12,
+    "tagBytes": 16,
+    "kdf": "scrypt(passphrase, \"semantlink-strata-v1:\" + cidHex, N=16384, r=8, p=1, dkLen=32)",
+    "aadFormat": "[0x53, 0x45, 0x01, 0x01] || UTF-8(cidHex)"
+  },
+  "vectors": [
+    {
+      "id": "sl-keyframe-8bit",
+      "magic": "SL",
+      "quantizationBits": 8,
+      "streamId": 2,
+      "streamSeq": 10,
+      "payloadBytes": 104,
+      "payloadHex": "53 4C 02 08 00 00 00 0A 01 02 58 58 3D 73 0F 17 2A 38 BD F8 47 55 69 1E 29 3B 33 41 55 F5 9E 0B 00 01 03 26 27 27 2A 24 F0 7A 75 A3 3D 00 01 00 52 8A 24 1A 20 8F 69 F5 EF 44 44 F8 FA FC 0B 43 6F 6E 76 6F 79 20 4C 65 61 64 00 02 34 9E 47 14 0F 95 79 85 EB 02 84 C7 E0 F2 FE 0C 45 73 63 6F 72 74 20 44 72 6F 6E 65",
+      "payloadBase64": "U0wCCAAAAAoBAlhYPXMPFyo4vfhHVWkeKTszQVX1ngsAAQMmJycqJPB6daM9AAEAUookGiCPafXvRET4+vwLQ29udm95IExlYWQAAjSeRxQPlXmF6wKEx+Dy/gxFc2NvcnQgRHJvbmU=",
+      "payloadSha256": "5c112beb1fe0d56f2b452f08025d587c84392adf3c19b1f10a7881097f4619a7",
+      "strataFrameBytes": 140,
+      "strataFrameHex": "53 54 52 41 01 01 00 00 A1 B2 C3 D4 E5 F6 07 18 00 00 00 02 00 00 00 0A 00 00 00 00 01 00 00 68 8C 94 15 6D 53 4C 02 08 00 00 00 0A 01 02 58 58 3D 73 0F 17 2A 38 BD F8 47 55 69 1E 29 3B 33 41 55 F5 9E 0B 00 01 03 26 27 27 2A 24 F0 7A 75 A3 3D 00 01 00 52 8A 24 1A 20 8F 69 F5 EF 44 44 F8 FA FC 0B 43 6F 6E 76 6F 79 20 4C 65 61 64 00 02 34 9E 47 14 0F 95 79 85 EB 02 84 C7 E0 F2 FE 0C 45 73 63 6F 72 74 20 44 72 6F 6E 65",
+      "strataFrameSha256": "52b57655eb8beb04c2440a8cd3a87cdc256aba25269207a4962a8471043ec7e7",
+      "expected": {
+        "entityCount": 2,
+        "firstEntityLabel": "Convoy Lead",
+        "firstEntityBbox": [
+          0.32157,
+          0.54118,
+          0.14118,
+          0.10196
+        ],
+        "svgSha256": "42cb1c0e976670ecb7f1f04043aa0df3631f06dbf2118c95ca15aa79c1244750"
+      }
+    },
+    {
+      "id": "sl-keyframe-12bit",
+      "magic": "SL",
+      "quantizationBits": 12,
+      "streamId": 2,
+      "streamSeq": 1,
+      "payloadBytes": 111,
+      "payloadHex": "53 4C 02 0C 00 00 00 01 01 02 58 58 3D 73 0F 17 2A 38 BD F8 47 55 69 1E 29 3B 33 41 55 F5 9E 0B 00 01 03 26 27 27 2A 23 DF 09 7A E7 5C A3 D3 D7 00 01 00 51 E8 A3 23 D1 9A 20 8F 69 F5 EF 44 44 F8 FA FC 0B 43 6F 6E 76 6F 79 20 4C 65 61 64 00 02 34 9E B4 7B 14 80 F6 95 79 85 EB 02 84 C7 E0 F2 FE 0C 45 73 63 6F 72 74 20 44 72 6F 6E 65",
+      "payloadBase64": "U0wCDAAAAAEBAlhYPXMPFyo4vfhHVWkeKTszQVX1ngsAAQMmJycqI98Jeudco9PXAAEAUeijI9GaII9p9e9ERPj6/AtDb252b3kgTGVhZAACNJ60exSA9pV5hesChMfg8v4MRXNjb3J0IERyb25l",
+      "payloadSha256": "e89602c4b0f27b7c65a3c08ba378fc34ae7a57fd10f9b9964e018891f2a6b766",
+      "strataFrameBytes": 147,
+      "strataFrameHex": "53 54 52 41 01 01 00 00 A1 B2 C3 D4 E5 F6 07 18 00 00 00 02 00 00 00 01 00 00 00 00 01 00 00 6F 03 CC D0 2C 53 4C 02 0C 00 00 00 01 01 02 58 58 3D 73 0F 17 2A 38 BD F8 47 55 69 1E 29 3B 33 41 55 F5 9E 0B 00 01 03 26 27 27 2A 23 DF 09 7A E7 5C A3 D3 D7 00 01 00 51 E8 A3 23 D1 9A 20 8F 69 F5 EF 44 44 F8 FA FC 0B 43 6F 6E 76 6F 79 20 4C 65 61 64 00 02 34 9E B4 7B 14 80 F6 95 79 85 EB 02 84 C7 E0 F2 FE 0C 45 73 63 6F 72 74 20 44 72 6F 6E 65",
+      "strataFrameSha256": "07e7fdbe830cdd3f73b439867bdc497720b8a75d0bb77881edf78540d2ffe273",
+      "expected": {
+        "entityCount": 2,
+        "firstEntityLabel": "Convoy Lead",
+        "firstEntityBbox": [
+          0.3199,
+          0.53993,
+          0.13993,
+          0.10012
+        ],
+        "svgSha256": "bdc59531600ddc0538626b898f88d4bf958687341accb8c27e6feb08317ed6da"
+      }
+    },
+    {
+      "id": "sl-keyframe-16bit",
+      "magic": "SL",
+      "quantizationBits": 16,
+      "streamId": 2,
+      "streamSeq": 12,
+      "payloadBytes": 118,
+      "payloadHex": "53 4C 02 10 00 00 00 0C 01 02 58 58 3D 73 0F 17 2A 38 BD F8 47 55 69 1E 29 3B 33 41 55 F5 9E 0B 00 01 03 26 27 27 2A 23 D7 F0 A3 7A E1 75 C2 A3 D6 3D 70 00 01 00 51 EB 8A 3D 23 D7 19 9A 20 8F 69 F5 EF 44 44 F8 FA FC 0B 43 6F 6E 76 6F 79 20 4C 65 61 64 00 02 34 9E B8 47 AE 14 7B 0F 5C 95 79 85 EB 02 84 C7 E0 F2 FE 0C 45 73 63 6F 72 74 20 44 72 6F 6E 65",
+      "payloadBase64": "U0wCEAAAAAwBAlhYPXMPFyo4vfhHVWkeKTszQVX1ngsAAQMmJycqI9fwo3rhdcKj1j1wAAEAUeuKPSPXGZogj2n170RE+Pr8C0NvbnZveSBMZWFkAAI0nrhHrhR7D1yVeYXrAoTH4PL+DEVzY29ydCBEcm9uZQ==",
+      "payloadSha256": "3f0d58c2bad9cfec63f78b4b82fba2408929b9c1e34c4f70a11a7f927eaa3df2",
+      "strataFrameBytes": 154,
+      "strataFrameHex": "53 54 52 41 01 01 00 00 A1 B2 C3 D4 E5 F6 07 18 00 00 00 02 00 00 00 0C 00 00 00 00 01 00 00 76 AF 12 20 D8 53 4C 02 10 00 00 00 0C 01 02 58 58 3D 73 0F 17 2A 38 BD F8 47 55 69 1E 29 3B 33 41 55 F5 9E 0B 00 01 03 26 27 27 2A 23 D7 F0 A3 7A E1 75 C2 A3 D6 3D 70 00 01 00 51 EB 8A 3D 23 D7 19 9A 20 8F 69 F5 EF 44 44 F8 FA FC 0B 43 6F 6E 76 6F 79 20 4C 65 61 64 00 02 34 9E B8 47 AE 14 7B 0F 5C 95 79 85 EB 02 84 C7 E0 F2 FE 0C 45 73 63 6F 72 74 20 44 72 6F 6E 65",
+      "strataFrameSha256": "b56160bbb843f3a879855ee10f8780c326cd568d49cc78314bea7016170e9336",
+      "expected": {
+        "entityCount": 2,
+        "firstEntityLabel": "Convoy Lead",
+        "firstEntityBbox": [
+          0.32,
+          0.54,
+          0.14,
+          0.10001
+        ],
+        "svgSha256": "9dab96fbcdc2795fc83167eae34392ea7c2e75e588dd51a2b5e7fb12c74519d1"
+      }
+    },
+    {
+      "id": "sd-delta-12bit",
+      "magic": "SD",
+      "quantizationBits": 12,
+      "streamId": 2,
+      "streamSeq": 2,
+      "payloadBytes": 30,
+      "payloadHex": "53 44 02 0C 00 00 00 02 00 00 00 01 01 EC 80 81 7E 00 01 00 5C 28 00 23 D1 9A 22 91 6B F7",
+      "payloadBase64": "U0QCDAAAAAIAAAABAeyAgX4AAQBcKAAj0ZoikWv3",
+      "payloadSha256": "373d5e657c135de71c0e556daee4be5bff8afb11eaea3efa6f3f78626f76b218",
+      "strataFrameBytes": 66,
+      "strataFrameHex": "53 54 52 41 01 01 00 00 A1 B2 C3 D4 E5 F6 07 18 00 00 00 02 00 00 00 02 00 00 00 00 01 00 00 1E 08 9E 54 09 53 44 02 0C 00 00 00 02 00 00 00 01 01 EC 80 81 7E 00 01 00 5C 28 00 23 D1 9A 22 91 6B F7",
+      "strataFrameSha256": "ada5cd903af32c1f10a15d2b5592adbc47728a1d63d476ca501b87254b3efb0a",
+      "expected": {
+        "entityCount": 2,
+        "firstEntityLabel": "Convoy Lead",
+        "firstEntityBbox": [
+          0.35995,
+          0.50012,
+          0.13993,
+          0.10012
+        ],
+        "svgSha256": "aa7ac55502993ecca85da3fe4a19038e9ed3fe0a9a88c5dcbce6c15546681a31"
+      }
+    },
+    {
+      "id": "sa-survival-audio",
+      "magic": "SA",
+      "streamId": 2,
+      "streamSeq": 3,
+      "payloadBytes": 98,
+      "payloadHex": "53 41 02 02 00 00 00 03 9B 1C 16 43 6C 65 61 72 20 63 6F 6D 6D 61 6E 64 20 64 69 73 70 61 74 63 68 00 3F 53 74 72 61 74 61 20 73 65 6D 61 6E 74 69 63 20 73 74 72 65 61 6D 20 6C 6F 63 6B 65 64 3B 20 63 6F 6E 76 6F 79 20 63 6C 65 61 72 20 74 68 72 6F 75 67 68 20 73 65 63 74 6F 72 20 74 77 6F 2E",
+      "payloadBase64": "U0ECAgAAAAObHBZDbGVhciBjb21tYW5kIGRpc3BhdGNoAD9TdHJhdGEgc2VtYW50aWMgc3RyZWFtIGxvY2tlZDsgY29udm95IGNsZWFyIHRocm91Z2ggc2VjdG9yIHR3by4=",
+      "payloadSha256": "1c799c60b72186e2321af69ac4a5ebfb961e4272e8e02855213308a668cf5086",
+      "strataFrameBytes": 134,
+      "strataFrameHex": "53 54 52 41 01 01 00 00 A1 B2 C3 D4 E5 F6 07 18 00 00 00 02 00 00 00 03 00 00 00 00 01 00 00 62 ED 6C FB F9 53 41 02 02 00 00 00 03 9B 1C 16 43 6C 65 61 72 20 63 6F 6D 6D 61 6E 64 20 64 69 73 70 61 74 63 68 00 3F 53 74 72 61 74 61 20 73 65 6D 61 6E 74 69 63 20 73 74 72 65 61 6D 20 6C 6F 63 6B 65 64 3B 20 63 6F 6E 76 6F 79 20 63 6C 65 61 72 20 74 68 72 6F 75 67 68 20 73 65 63 74 6F 72 20 74 77 6F 2E",
+      "strataFrameSha256": "7760e8e78027815f5d8cbbcfc7dee88921fe030b51064297fb387f24081cd32f",
+      "expected": {
+        "meaningText": "Strata semantic stream locked; convoy clear through sector two.",
+        "urgency": "critical"
+      }
+    },
+    {
+      "id": "se-v1-encrypted-sl-12bit",
+      "magic": "SE",
+      "quantizationBits": 12,
+      "streamId": 2,
+      "streamSeq": 4,
+      "payloadBytes": 143,
+      "payloadHex": "53 45 01 01 01 02 03 04 05 06 07 08 09 0A 0B 0C 55 41 DF 65 50 B3 78 A4 1D 3D DF 32 AC 9E DF 7E F0 70 DB 3B 01 02 BD 8C 6D 02 C6 BC EB EF E0 32 52 FA 5C 69 1D 45 37 A3 57 D5 C5 C7 D1 16 93 CD D3 97 3A B1 D2 77 B6 C0 4C DD C3 D3 2A 1D B0 B2 B2 A8 3E 5B 47 F5 53 65 39 96 C3 AF CC 6A C6 AD 4A EC 8C CA CD 2D B9 1D ED 72 B8 10 74 57 B8 29 DC 60 0E 4B CB E4 D5 6C 51 27 10 D7 80 5F 01 AF FD 3D 1D B1 6B B8 E8 37 45 85 C2 F1 2C F6 AA",
+      "payloadBase64": "U0UBAQECAwQFBgcICQoLDFVB32VQs3ikHT3fMqye337wcNs7AQK9jG0Cxrzr7+AyUvpcaR1FN6NX1cXH0RaTzdOXOrHSd7bATN3D0yodsLKyqD5bR/VTZTmWw6/MasatSuyMys0tuR3tcrgQdFe4KdxgDkvL5NVsUScQ14BfAa/9PR2xa7joN0WFwvEs9qo=",
+      "payloadSha256": "ce8b74ce648ff27b34b86c47aa9db10e9ac77d85f487c83f415e58ad52a89beb",
+      "strataFrameBytes": 179,
+      "strataFrameHex": "53 54 52 41 01 01 00 00 A1 B2 C3 D4 E5 F6 07 18 00 00 00 02 00 00 00 04 00 00 00 00 01 00 00 8F 1B 5E A4 DC 53 45 01 01 01 02 03 04 05 06 07 08 09 0A 0B 0C 55 41 DF 65 50 B3 78 A4 1D 3D DF 32 AC 9E DF 7E F0 70 DB 3B 01 02 BD 8C 6D 02 C6 BC EB EF E0 32 52 FA 5C 69 1D 45 37 A3 57 D5 C5 C7 D1 16 93 CD D3 97 3A B1 D2 77 B6 C0 4C DD C3 D3 2A 1D B0 B2 B2 A8 3E 5B 47 F5 53 65 39 96 C3 AF CC 6A C6 AD 4A EC 8C CA CD 2D B9 1D ED 72 B8 10 74 57 B8 29 DC 60 0E 4B CB E4 D5 6C 51 27 10 D7 80 5F 01 AF FD 3D 1D B1 6B B8 E8 37 45 85 C2 F1 2C F6 AA",
+      "strataFrameSha256": "4a74c1944e6b967c242092e35e8066965eb35989ce92f6a3437116f1b749424c",
+      "expected": {
+        "innerMagic": "SL",
+        "innerPayloadSha256": "e89602c4b0f27b7c65a3c08ba378fc34ae7a57fd10f9b9964e018891f2a6b766",
+        "passphrase": "strata-golden-vector-v1"
+      }
+    }
+  ]
+}

@@ -74,18 +74,30 @@ function quantFromCode(code: number): QuantizationBits {
   return 12;
 }
 
+export function normalizeQuantizationBits(bits?: number | null): QuantizationBits {
+  if (typeof bits !== 'number' || !Number.isFinite(bits)) return 12;
+  if (bits <= 9) return 8;
+  if (bits >= 15) return 16;
+  return 12;
+}
+
 export function selectAdaptiveQuantization(
   requested: QuantizationBits,
   hint?: StrataLinkHint
 ): QuantizationBits {
-  if (hint?.preferredQuantizationBits) {
-    return hint.preferredQuantizationBits;
+  const safeRequested = normalizeQuantizationBits(requested);
+  if (hint?.preferredQuantizationBits !== undefined) {
+    const normalizedPreferred = normalizeQuantizationBits(hint.preferredQuantizationBits);
+    if (hint.operationalMode === 'normal' || hint.operationalMode === 'congested') {
+      return Math.min(safeRequested, normalizedPreferred) as QuantizationBits;
+    }
+    return normalizedPreferred;
   }
   if (hint?.operationalMode === 'survival' || hint?.operationalMode === 'degraded') {
     return 8;
   }
   if (hint?.operationalMode === 'congested') {
-    return requested === 16 ? 12 : requested;
+    return safeRequested === 16 ? 12 : safeRequested;
   }
   if (
     typeof hint?.effectiveCapacityKbps === 'number' &&
@@ -94,7 +106,7 @@ export function selectAdaptiveQuantization(
   ) {
     return 8;
   }
-  return requested;
+  return safeRequested;
 }
 
 export function wrapWireEnvelope(

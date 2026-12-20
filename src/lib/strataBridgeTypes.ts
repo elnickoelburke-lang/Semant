@@ -4,6 +4,12 @@ export type StrataBridgeMode = 'local' | 'remote';
 export type StrataDispatchPolicy = 'mirror' | 'fec';
 export type StrataBrainMode = 'normal' | 'congested' | 'degraded' | 'survival';
 
+export interface StrataLinkHint {
+  operationalMode?: StrataBrainMode;
+  effectiveCapacityKbps?: number;
+  preferredQuantizationBits?: QuantizationBits;
+}
+
 export interface StrataPathStatus {
   slot: 0 | 1 | 2;
   id: string;
@@ -39,12 +45,32 @@ export interface StrataTransmittedFrameLog {
   summary: string;
 }
 
+export type StrataSemanticStreamMode =
+  | 'local-concentrator'
+  | 'persistent-semantic-stream'
+  | 'file-fallback';
+
+export interface StrataPliRequest {
+  streamId: number;
+  missingBaseSeq: number;
+  lastGoodSeq: number;
+  reason: 'missing-keyframe' | 'decode-error' | 'late-join';
+}
+
 export interface StrataBridgeStatus {
   connected: boolean;
   mode: StrataBridgeMode;
   strataUrl: string;
   cid: string | null;
   clientIp: string | null;
+  contractVersion?: string;
+  semanticStreamMode?: StrataSemanticStreamMode;
+  semanticStreamId?: number;
+  telemetrySource?: 'strata-live' | 'local-heuristic';
+  estimatedLossPct?: number | null;
+  lastTelemetryAt?: string | null;
+  pliRequestsHandled?: number;
+  lastPliAt?: string | null;
   operationalMode: StrataBrainMode;
   recommendedQuantizationBits: QuantizationBits;
   activePathCount: number;

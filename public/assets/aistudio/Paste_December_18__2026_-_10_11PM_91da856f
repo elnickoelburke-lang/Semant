@@ -1,0 +1,199 @@
+Stratalink
+Gemini
+Gemini 4 Neon
+Ran for 9m 23s
+
+Worked for 9m 23s
+Build Reed-Solomon GF(2^8) FEC for TypeScript & Rust
+Done
+Build live device-key enforcement & Stripe billing backend
+Done
+Wire RS-FEC, device-key guard & Stripe routes into server
+Done
+Add RS-FEC proof, live key sync & Stripe checkout to UI
+Done
+Verify build, security scan & live E2E proofs
+Done
+Everything that can be built in software is now complete and verified live:
+Multi-Erasure Reed-Solomon GF(2^8) FEC (Web + Rust): Recovers 2 or 3 simultaneously lost shards in a single burst (RS(4, 2) and RS(6, 3)), rejects below-threshold corrupted blocks, and includes a live proof button in the Native Kit tab alongside the FIDO2 passkey proof.
+Live Concentrator Device-Key Enforcement: Syncs only SHA-256 device-key digests from Fleet & Billing to the concentrator, verifies presented device keys in constant time, and immediately blocks forged or revoked keys (HTTP 403) with a 1-click live test bar.
+Commercial Stripe Billing & Signed Webhooks: Wired subscription Checkout (AUD Starter / Pro / Enterprise) and a raw-body HMAC-SHA-256 webhook endpoint (/api/strata/billing/webhook) plus a 1-click live signed-webhook & replay-protection proof in Fleet & Billing.
+Security safeguards applied:
+Raw device keys and Stripe secrets are never hardcoded or exposed to the browser; all Stripe credentials load strictly from server environment variables (templated in .env.example).
+Device keys and Stripe webhooks are verified with constant-time crypto.timingSafeEqual over SHA-256 / raw-body HMAC-SHA-256, with a 5-minute webhook replay window and terminal key revocation.
+All key checks, FEC proofs, and webhook verifications are recorded to the tamper-evident SHA-384 hash-chained audit ledger.
+Manual steps left for you to launch:
+Push to GitHub (from the AI Studio GitHub icon) so GitHub Actions builds your Linux binary and Android APK automatically.
+Real phone field test: Install the Android APK on your phone, point it at your concentrator, and test live 5G + Wi-Fi drop/handoff.
+Deploy to Sydney Cloud Run: Run the Sydney deploy script in /native/deploy-au/ (deploy-gcp-sydney.sh) with STRATA_REQUIRE_FIPS=true and STRATA_REQUIRE_DEVICE_KEY=true.
+Add live credentials when ready to charge & publish: Add your 4 Android release keystore secrets to GitHub Actions (for Play Store .aab signing) and add STRIPE_SECRET_KEY + STRIPE_WEBHOOK_SECRET to your Sydney Cloud Run environment.
+What is a secret key
+Gemini 4 Neon
+Ran for 11s
+A secret key is like a private, ultra-long password that lets your server or a trusted device prove its identity and perform protected actions—like charging a customer's card through Stripe, signing your Android app for the Play Store, or connecting a phone to your Strata concentrator.
+Because anyone who has a secret key can act as you, it should never be pasted into public code or shared publicly; instead, you store it privately in your server's settings (environment variables) or GitHub Secrets, where your app reads it safely behind the scenes.
+How to deploy to sydney cloud run?
+Gemini 4 Neon
+Ran for 25s
+
+Worked for 25s
+The easiest way—even without installing anything on your computer—is right inside Google Cloud Shell in your browser:
+Push your app to GitHub using the GitHub button at the top of AI Studio.
+Open Google Cloud Shell at https://shell.cloud.google.com (sign in with your Google account and make sure billing is enabled on your Google Cloud project—for example your existing project gen-lang-client-0998131988 or a new one).
+Clone your GitHub repo and run the Sydney deploy script in the Cloud Shell terminal:
+Bash
+git clone https://github.com/YOUR-USERNAME/YOUR-REPO.git
+cd YOUR-REPO
+export GCP_PROJECT_ID="YOUR-PROJECT-ID"
+bash native/deploy-au/deploy-gcp-sydney.sh
+This automatically creates your Sydney (australia-southeast1) HSM signing key, 7-year audit storage bucket, container build, and live Cloud Run URL.
+Add your live keys in Cloud Run: In Google Cloud Console → Cloud Run → strata-concentrator → Edit & Deploy New Revision → Variables & Secrets, add STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, and (when ready to lock down to enrolled devices) STRATA_REQUIRE_DEVICE_KEY=true.
+(Note: Cloud Run runs your full web app, WebSocket bonding, and billing portal over HTTPS in Sydney; when you want direct raw UDP port 3001 tunnels for the native Android/Rust apps, you run the exact same container on a Sydney Google Compute Engine VM with UDP 3001 open.)
+Why wouldnt you correctly pre fill it?
+Screenshot_20261217_181620_Chrome.jpg
+Screenshot_20261217_181620_Chrome.jpg
+Gemini 4 Neon
+Ran for 0s
+Quota limits exceeded
+Perform a strictly READ-ONLY source audit of this Strata repository for Phase 1 cross-integration with SemantLink v2.STRICT CONSTRAINTS:- Do NOT modify, overwrite, or create any source files.- Distinguish implemented code from simulations, stubs, or proposed specs.- Cite exact file paths, line numbers, functions, and interfaces for every finding.Context from our completed SemantLink v2 audit:- SemantLink v2 emits binary frames with 2-byte magic prefixes SL (keyframe), SD (delta), SA (survival audio), supporting quantization bit depths 8 | 12 | 16 (no 10-bit mode).- SemantLink’s bridge currently works around Strata’s UTF-8 streamId: 1 datagram path and 1,200-chunk file cap by opening a fresh kind: 'file' stream per frame, finalizing it, and downloading it back via /download.- SemantLink’s SceneStateStore requires an SL base keyframe before decoding SD deltas (otherwise needing a receiver-to-sender PLI keyframe request).Please inspect the actual source code and verify all 6 items:1. Actual binary handling, stream kinds, chunk caps, and lifecycle limits in Strata’s server.ts.2. Whether TypeScript StrataClient.ts supports raw binary semantic frames + priority mirroring (SL/SD/SA), or remains UTF-8 datagram-oriented.3. Whether the Rust (semantlink.rs / core) and Android (StrataWire.kt / bonding engine) implementations can receive, transport, and preserve genuine semantlink-core binary frames (vs synthetic 10-byte test frames), and note any differences across TypeScript, Rust, and Android (including quantization recommendations like 12/10/8 vs 16/12/8).4. What exact telemetry, path health, FEC/congestion state, and resource/admission interfaces CentralApplicationBrain currently exposes (and whether /api/strata/introspect or WebSocket/SSE exposes them to SemantLink).5. Whether a persistent kind: 'semantic-stream' can be added to Strata without breaking existing file transfers, voice recordings, or existing stream IDs/clients.6. Whether a 256-frame sliding window is appropriate for Strata’s actual transport/buffer architecture (or what window size/eviction strategy fits best).Return a structured Strata Phase 1 Audit Report covering all 6 points plus TypeScript vs Rust vs Android differences, and wait for approval before making any changes.
+Gemini 4 Neon
+Ran for 6m 42s
+
+Worked for 6m 42s
+Strata Phase 1 Source Audit Report (SemantLink v2 Cross-Integration)
+Audit Scope: Strictly read-only inspection of /server.ts, /src/protocol/*, /src/transport/StrataClient.ts, /src/brain/CentralBrain.ts, /native/rust-linux/src/*, and /native/android/app/src/main/java/io/strata/duallink/*. No files were modified.
+1. Binary Handling, Stream Kinds, Chunk Caps & Lifecycle Limits (server.ts)
+Implemented Binary Transport & Framing
+Wire Codec (src/protocol/wire.ts:22-25, 112-184): Fixed 36-byte big-endian STRA v1 header (STRATA_MAGIC = 0x53545241, STRATA_HEADER_SIZE = 36, IEEE 802.3 CRC-32 at bytes 32..35), MAX_SHARD_PAYLOAD = 65535 (bounded by uint16 originalLen). FrameType: DATA=1, FEC_PARITY=2, MIRROR_DUP=3, PROBE=4, ACK=5 (wire.ts:27-33).
+Three Live Binary Ingress Paths in server.ts:
+WebSocket /ws/strata (server.ts:1014-1114): WebSocketServer({ noServer: true, maxPayload: 128 * 1024 }) (line 1014). Requires in-band JSON auth frame first (lines 1051-1089). After auth, non-binary WS messages are silently dropped (if (!isBinary) return;, line 1095). Binary frames pass to ingestBinaryFrame(boundSession, buf, boundPathSlot, clientIp) (line 1100) and return JSON { kind: 'ack', ...res } (line 1102). The server never sends binary frames over WebSocket—only JSON (connected, ack, datagram).
+HTTP Binary POST /api/strata/ingest/:pathSlot (server.ts:1209-1233): Uses express.raw({ type: 'application/octet-stream', limit: '128kb' }) (line 1118), validates pathSlot in [0, 1, 2] (line 1216), calls ingestBinaryFrame (line 1227), returns JSON IngestResult (HTTP 409 on replay, 400 on CRC/limit error).
+Authenticated UDP4 :3001 (server.ts:3765-3887): Verifies 32-byte HMAC-SHA-256 trailer (verifyUdpDatagramForSession, line 3789), calls ingestBinaryFrame (line 3845), and sends a signed binary STRA v1 FrameType.ACK carrying a 5-byte payload: [fecRecoveredSeq (u32 BE), recQuantBits (u8)] (lines 3853-3879).
+AEAD Decryption Scope: server.ts ONLY performs AES-256-GCM payload decryption on UDP frames matching TWO_WAY_TUN_STREAM_ID = 8800 (server.ts:196, 3810-3843), where it swaps IPv4 src/dst and echoes packets back via dispatchReturnPacketToPeers. No AEAD decryption occurs in ingestBinaryFrame or on HTTP/WS ingest for any other streamId.
+Stream Kinds & Handling
+StreamAssembler (server.ts:73-91): Supports exactly three kinds: kind: 'file' | 'audio' | 'datagram' (line 75).
+Implicit creation (getOrCreateStream, server.ts:679-709): Assigns kind: streamId === 1 ? 'datagram' : 'file' (line 689).
+Explicit creation (POST /api/strata/stream/init, server.ts:1236-1279):
+Coerces kind = req.body?.kind === 'audio' ? 'audio' : 'file' (line 1246)—any other kind string silently becomes 'file'.
+Rejects streamId < 2, expectedChunks < 1 || expectedChunks > MAX_CHUNKS_PER_STREAM, or expectedBytes < 1 || expectedBytes > MAX_TRANSFER_BYTES with HTTP 400 (lines 1251-1263).
+Why streamId === 1 (kind: 'datagram') breaks binary SemantLink frames:
+In both ingestBinaryFrame (server.ts:838-853) and attemptBlockRecovery (server.ts:933-948), payloads are destructively UTF-8 decoded and truncated to 512 characters: Buffer.from(exactBytes).toString('utf8').slice(0, 512) (lines 839, 934), then stored in session.datagrams (capped at 40, serialized to top 25 at line 966) and broadcast via broadcastJsonToSessionSockets(session, { kind: 'datagram', event: ev }) (lines 852, 947).
+Hidden hard stop on streamId === 1: streamId === 1 still inserts every frame into stream.chunks (server.ts:835) with no eviction and still enforces stream.chunks.size >= MAX_CHUNKS_PER_STREAM (server.ts:825-827). After 1,200 datagrams, streamId === 1 permanently fails with 'Stream chunk limit exceeded'.
+Why SemantLink's per-frame kind: 'file' workaround is brittle:
+POST /api/strata/stream/:streamId/finalize (server.ts:1282-1345) concatenates seq = 0..expectedChunks-1 into stream.finalizedBuffer and computes SHA-256; GET /api/strata/stream/:streamId/download (server.ts:1348-1365) serves bytes via HTTP pull only.
+Because getOrCreateStream evicts the oldest stream whenever session.streams.size >= 16 (server.ts:683-686), opening a fresh kind: 'file' stream per frame churns the 16-stream map continuously (and can evict older streams—including streamId === 1—if not yet downloaded).
+Hard Caps, Eviction & FEC Status in server.ts
+Limit / Store	Exact Constant / Behavior	Source Citation
+Concurrent sessions	MAX_SESSIONS = 64, LRU eviction in pruneIdleSessions	server.ts:57, 571-599
+Session idle TTL	SESSION_TTL_MS = 15 * 60 * 1000 (15 min)	server.ts:58, 574
+Max transfer bytes	MAX_TRANSFER_BYTES = 12 * 1024 * 1024 (12 MB)	server.ts:59, 1259
+Max chunks per stream	MAX_CHUNKS_PER_STREAM = 1200 (hard reject, no eviction)	server.ts:60, 825-827, 1256
+Max streams per session	Hardcoded 16 (FIFO Map eviction of oldest key)	server.ts:683-686
+Anti-replay set	session.seenFrameKeys, FIFO cap 12000, key ${streamId}:${globalSeq}:${type}:${pathSlot}	server.ts:780-800
+Live FEC in ingestBinaryFrame	Single-erasure XOR-FEC only (src/protocol/fec.ts, fecK in 2..16)	server.ts:857-894, 909-952
+stream.fecBlocks eviction	None (unbounded within a stream until stream/init or stream eviction)	server.ts:83, 858-890
+Reed-Solomon GF(2^8)	Implemented in src/protocol/reedSolomon.ts, but NOT wired into ingestBinaryFrame—only exercised in POST /api/strata/rs-fec-test	server.ts:3398-3485
+udp-failover-test (semantlink-tactical)	Synthetic / simulated scenario using 6 random 392B payloads with SL/SD/SA headers + sleep(simDelayMs) over localhost UDP	server.ts:1810-1960
+2. TypeScript StrataClient.ts (src/transport/StrataClient.ts)
+Finding: StrataTransportClient does NOT support raw binary semantic frames, SL/SD/SA inspection, priority mirroring, or binary WebSocket reception.
+Datagram Path (sendBondedDatagram, StrataClient.ts:1187-1245):
+Strictly UTF-8 string-oriented (text: string, new TextEncoder().encode(text.trim()), line 1201), hardcoded to streamId: 1 (lines 1211, 1230), fecK: 0, blockId: 0.
+Mirroring (mirror = true, lines 1222-1239) only sends to at most 2 paths (primarySlot + 1 backupSlot), not all active paths.
+Offline outbox (pendingOutbox, line 188) is typed { text: string; mirror: boolean; queuedAt: number }[].
+Triggers a full await this.refreshServerState() HTTP poll after every single datagram (line 1242).
+Bulk Transfer Path (sendBondedTransfer / executeBondedTransferCore, StrataClient.ts:1247-1552):
+Restricted to options.kind: 'file' | 'audio' (line 1252), fixed chunkSize = 16384 (line 1327).
+Requires POST /api/strata/stream/init (line 1351) → frame loop → hardcoded 120ms delay (setTimeout(r, 120), line 1509) → POST /api/strata/stream/:id/finalize (line 1511).
+Blocked from concurrent execution by CentralApplicationBrain.requestAdmission (CentralBrain.ts:450-466).
+WebSocket Receive Handler (openWebSocketPath, StrataClient.ts:888-917):
+Explicitly sets ws.binaryType = 'arraybuffer' (line 873), but immediately discards all binary WS frames: if (typeof evt.data !== 'string') return; (line 889).
+Only handles JSON messages connected, ack, and datagram (which calls refreshServerState()).
+SemantLink Awareness: Zero references to SL, SD, SA, SemantLink, PLI, or recommendedQuantizationBits in StrataClient.ts (other than storing the raw /api/strata/introspect response in this.serverIntrospection on line 1086).
+3. Rust & Android SemantLink Frame Compatibility + Cross-Platform Differences
+Rust (/native/rust-linux/src/)
+Can it detect, mirror, and preserve genuine semantlink-core frames? Partially YES (at the transport helper layer), with critical gaps:
+detect_semantlink_frame(payload: &[u8]) (semantlink.rs:36-46) only checks payload.len() >= 3 and leading 2 bytes (b'S', b'L' | b'D' | b'A'). It does not parse or enforce the synthetic 10-byte header—so genuine semantlink-core binary frames passed to send_bonded_payload (bonding.rs:246-474) ARE detected, trigger force_mirror = true across all healthy links (bonding.rs:258-259, 317-318), and keep payload bytes intact.
+Implemented vs Synthetic/Stub:
+Synthetic test generator: build_semantlink_test_frame (semantlink.rs:62-77) creates a synthetic 10-byte header ([magic(2), v=2(1), quant(1), seq(4), len(2), ...desc]). Both Commands::SendSemantlink (main.rs:300-359) and run_field_failover_demo (bonding.rs:657-689) send only this synthetic payload, not external semantlink-core input.
+Chunking & Receive Gaps: send_bonded_payload chunks at CHUNK_SIZE = 1100 (bonding.rs:266). If a genuine SL keyframe > 1,100 B is split into multiple shards, only shard 0 begins with SL. In standalone run_udp_concentrator (bonding.rs:480-637), detect_semantlink_frame(&clear) runs per-shard (line 554) and only logs to stdout; received chunks accumulate in an unbounded received_seqs HashMap (bonding.rs:496, 565-566) with no frame reassembly callback, no SL keyframe state, and no PLI.
+AEAD / XOR-FEC & Server Mismatch: When encrypt_aead: true (default for SendSemantlink, main.rs:343), Rust skips XOR-FEC parity (if encoded.k >= 2 && !opts.encrypt_aead, bonding.rs:406). Worse, if pointed at server.ts UDP :3001 on stream_id: 42, server.ts does NOT decrypt AES-256-GCM (only streamId === 8800 is decrypted at server.ts:3811), so server.ts stores opaque ciphertext. Also SendFile hardcodes stream_id: 1 (main.rs:275), colliding with server.ts's UTF-8 datagram stream!
+Reed-Solomon: Implemented in native/rust-linux/src/reed_solomon.rs (mod reed_solomon; in main.rs:21), but not yet wired into bonding.rs.
+Quantization Mismatch: recommended_quantization_bits (semantlink.rs:51-59) returns 12 | 10 | 8 (emits unsupported 10-bit when loss >= 6%; never emits 16-bit).
+Android (/native/android/app/src/main/java/io/strata/duallink/)
+Can it detect, mirror, and preserve genuine semantlink-core frames? Partially YES (send-side), with gaps:
+StrataWire.detectSemantLinkMagic(payload: ByteArray) (StrataWire.kt:228-236) only inspects payload.size >= 3 and bytes [0..1] for SL/SD/SA. Passing a genuine semantlink-core ByteArray into StrataBondingEngine.sendBondedPayloadOverHttps (StrataBondingEngine.kt:154-356) or sendBondedPayload (StrataBondingEngine.kt:362-507) triggers forceMirror = true across all active radios (lines 172-173, 229-230, 372-373, 412-413) and preserves the payload bytes.
+Implemented vs Synthetic/Stub:
+Synthetic payload in UI: MainActivity.sendTestBurst (MainActivity.kt:191-192) builds a dummy 392-byte array ['S', 'L', 2, 12] + 388 bytes.
+AEAD / Server Mismatch on HTTPS: sendBondedPayloadOverHttps skips stream/init, finalize, and XOR-FEC parity whenever encryptAes256Gcm = true (StrataBondingEngine.kt:187, 292, 329), encrypting shards with P-384 epochKeys.aeadKey (line 240)—which server.ts /api/strata/ingest/:slot never decrypts.
+No Receive Path for Semantic Streams: StrataBondingEngine is transmit-only (reads only ACKs). StrataVpnService (StrataVpnService.kt:196-238) only receives encrypted Layer-3 IPv4 packets on streamId = 8800.
+Key Derivation Split: HTTPS mode uses P-384 epochKeys.aeadKey (StrataBondingEngine.kt:240), whereas direct UDP sendBondedPayload (line 422) still uses legacy bearer-token creds.aesKey and StrataWire.signUdpDatagram (unlike StrataVpnService, which uses P-384).
+Quantization Mismatch: HTTPS mode hardcodes if (usedSlots.size >= 2) 12 else 8 (StrataBondingEngine.kt:350); UDP mode initializes 12 | 8 (line 401) and overwrites from byte [4] of server ACK (line 463), which can return unsupported 10-bit from server.ts:519-523.
+Cross-Platform Comparison Matrix (TypeScript vs Rust vs Android)
+Capability	TypeScript (server.ts + StrataClient.ts)	Rust (native/rust-linux)	Android (native/android)
+SL/SD/SA magic detection	Missing in StrataClient.ts & ingestBinaryFrame (only synthetic in udp-failover-test)	Implemented (semantlink.rs:36-46, 2-byte prefix + len>=3)	Implemented (StrataWire.kt:228-236, 2-byte prefix + len>=3)
+Priority mirroring on SL/SD/SA	Missing (datagram mirrors max 2 paths; file uses scheduler)	Implemented across all healthy links (bonding.rs:259, 317)	Implemented across all active radios (StrataBondingEngine.kt:173, 229, 373, 412)
+Max chunk size	16,384 B (file) / up to 65,535 B wire max	1,100 B (bonding.rs:266)	1,100 B (StrataBondingEngine.kt:176, 388)
+Inner AEAD (AES-256-GCM)	UDP streamId=8800 only (server.ts:3811); none on HTTP/WS ingest	Implemented (crypto.rs); disables XOR-FEC (bonding.rs:406)	Implemented (StrataWire.kt); disables XOR-FEC & stream/init (StrataBondingEngine.kt:187, 292)
+Live transport FEC	XOR-FEC (fec.ts); RS GF(2^8) (reedSolomon.ts) self-test only	XOR-FEC (fec.rs); RS GF(2^8) (reed_solomon.rs) unwired	XOR-FEC (StrataFec.kt); no RS GF(2^8)
+Quantization recommendation	12 | 10 | 8 (server.ts:519-523; /introspect passes lossPct=0 → 12 | 8 only; satcom-handoff emits 10)	12 | 10 | 8 (semantlink.rs:51-59) — invalid 10, missing 16	HTTPS: 12 | 8 (StrataBondingEngine.kt:350); UDP: server ACK 12 | 10 | 8 — missing 16
+Inbound semantic frame push / PLI	Missing (WS only pushes UTF-8 datagram; post-auth client JSON ignored)	Missing (concentrator logs & stores raw shards only)	Missing (engine is send-only; VPN is IPv4 streamId=8800 only)
+Quantization Alignment Bug: SemantLink v2 supports 8 | 12 | 16 bits (no 10-bit mode). Both server.ts:519-523 (computeRecommendedQuantBits), server.ts:1870 (quantAfter = 10), and native/rust-linux/src/semantlink.rs:51-59 (recommended_quantization_bits) currently emit 12 | 10 | 8, and Android emits 12 | 8. All four sites must be aligned to 16 | 12 | 8 (e.g., 16 when healthy multi-path & low loss, 12 when degraded/moderate loss, 8 when single-path/high loss).
+4. CentralApplicationBrain Interfaces & Server Telemetry Exposure
+What CentralApplicationBrain (src/brain/CentralBrain.ts) Exposes (Client-Side Only)
+CentralApplicationBrain runs strictly inside the browser client (StrataClient.ts:185), never on the server.
+Snapshot Interface (BrainStateSnapshot, CentralBrain.ts:79-112, built by getSnapshot(), lines 583-739):
+operationalMode: 'nominal' | 'degraded-multi-path' | 'single-path-constrained' | 'offline-buffering' (lines 82, 694-701).
+policy: { autopilotEnabled, scheduler ('stripe_fec' | 'min_rtt_fec' | 'mirror_redundant'), fecBlockK, decisions: AutopilotDecision[] } (lines 83-88).
+ports: OccupiedPortRecord[] (lines 37-51, 632-680): 5 ports (path-0, path-1, path-2, mic-io, server-ram) with state (available | occupied | reserved | locked | offline), cwndShards, inFlightShards, health (ready | busy | degraded | offline), reservedFor, activeOperation.
+resourceHeadroom (lines 92-103): liveTransportPaths, availableTransportPaths, totalTransportPaths, totalCwndShards, serverMemoryRssMb, serverSessionUtilization, replaysBlockedByServer, fecRecoveredTotal, observedIpsCount, queuedOutboxCount.
+securityPosture (lines 104-110): sessionAuthenticated, inBandWsAuth, webCryptoSha256, replaysBlocked, micHardwareAvailable.
+activeOperations, concurrencyMatrix (CONCURRENCY_MATRIX, lines 132-158), arbitrationLog (last 24 ArbitrationDecision entries).
+Control & Admission Methods:
+getScheduler(), getFecBlockK(), isAutopilotEnabled(), getCwnd(slot), markShardInFlight(slot, delta), getDispatchableSlots(paths, scheduler), onPathFeedback(slot, rttMs, hadError) (RTT-gradient AIMD, lines 289-306), evaluateAutonomousPolicy(trigger, paths, connected) (lines 313-400).
+requestAdmission(req: AdmissionRequest, paths, serverIntro): AdmissionResult (lines 424-573) & releaseOperation(opId) (line 575).
+OperationKind (CentralBrain.ts:35) is 'file-transfer' | 'voice-record' | 'datagram-burst' | 'validation-suite'—no 'semantic-stream' operation kind exists, and datagram-burst is currently unused in StrataClient.ts.
+Missing metrics in CentralApplicationBrain: No packet-loss percentage calculation (only error counts + fecRecoveredTotal), no recommendedQuantizationBits output, and per-path RTT/jitter live on StrataClient.paths (ClientPathRuntime, StrataClient.ts:14-26) rather than inside BrainStateSnapshot.
+What server.ts Exposes to External SemantLink Consumers
+No SSE endpoint exists anywhere in server.ts.
+WebSocket /ws/strata does not push telemetry, path health, cwnd, or quantization hints—only connected, per-frame ack, and UTF-8 datagram.
+GET /api/strata/introspect (server.ts:1379-1466, src/protocol/introspection.ts:12-44, HTTP-poll only, requires x-strata-cid + Bearer):
+Exposes Node/process host metrics (memoryRssMb, heapUsedMb, activeSessions, maxSessions, maxTransferBytes, maxChunksPerStream, totalOpenWsSockets, udpIngressPort, udpActive, aeadCipher, networkInterfaces, registeredTransports, limitations).
+Exposes recommendedQuantizationBits (server.ts:1432), but computes it solely from a coarse 30-second lastSeenAt count (activePathCount, lines 1409-1411) with lossPct permanently omitted (0)—so it never reflects RTT, jitter, cwnd, or packet loss.
+GET /api/strata/session/state (server.ts:1368-1376, serializeSessionState, lines 954-987, HTTP-poll only):
+Exposes server-observed pathStats (framesReceived, bytesReceived, crcErrors, lastSeenAt, wsConnected), observedIps, totals (totalFrames, totalBytes, totalFecRecovered, totalDuplicatesDeduped, totalReplaysRejected), datagrams (top 25 UTF-8), and non-datagram streams.
+Does NOT expose CentralApplicationBrain state (operationalMode, cwnd, RTT/jitter, scheduler, fecBlockK, arbitrationLog, or port locks).
+Cross-Origin Note: server.ts has no CORS headers configured (Access-Control-Allow-Origin) if SemantLink runs as a separate web origin rather than in-process / server-proxied.
+5. Feasibility of Adding Persistent kind: 'semantic-stream' Without Breaking Existing Clients
+Verdict: YES — cleanly additive and 100% backward-compatible, provided the following exact boundaries are preserved:
+Stream ID Isolation Already Supported (src/protocol/wire.ts:12, 129, 156):
+Existing Stream IDs in use: 0 (PROBE), 1 (UTF-8 datagram), 10+ (browser file/audio, StrataClient.ts:197), 7/42/50+/100/200 (Rust/Android demos), 8800 (Two-Way UDP TUN).
+Initializing a persistent semantic stream via POST /api/strata/stream/init with { streamId >= 2, kind: 'semantic-stream' } (e.g., dedicated streamId = 2 or caller-chosen ID) causes zero collision with existing file transfers, voice recordings, streamId = 1 datagrams, or 8800 TUN.
+Exact Required Server Touchpoints (Zero Breaking Changes):
+StreamAssembler.kind (server.ts:75) & ServerSessionState (StrataClient.ts:76): widen union to 'file' | 'audio' | 'datagram' | 'semantic-stream'.
+POST /api/strata/stream/init (server.ts:1246-1263): accept kind === 'semantic-stream' with expectedChunks = 0, expectedBytes = 0 permitted ONLY for 'semantic-stream' (existing 'file' and 'audio' validation remains identical).
+getOrCreateStream (server.ts:683-686): protect active 'semantic-stream' (and 'datagram') streams from the 16-stream FIFO map eviction so file transfers cannot evict a live semantic channel.
+ingestBinaryFrame (server.ts:825-854) & attemptBlockRecovery (server.ts:928-950): branch specifically on stream.kind === 'semantic-stream' to (a) bypass MAX_CHUNKS_PER_STREAM = 1200 in favor of sliding-window ring eviction, (b) keep exact raw Uint8Array bytes without UTF-8 decoding, (c) inspect 2-byte SL/SD/SA magic and pin the latest SL base keyframe, and (d) push received semantic frames to subscribed session WebSockets (either binary WS frames—which existing clients safely ignore due to StrataClient.ts:889—or opt-in JSON/binary frames) plus an authenticated HTTP pull/cursor endpoint.
+Receiver→Sender PLI Control Path: server.ts:1095 currently drops all non-binary post-auth WS messages (if (!isBinary) return;). Allowing post-auth JSON control frames (e.g., { kind: 'pli', streamId, reason }) on /ws/strata and forwarding them to session sockets via broadcastJsonToSessionSockets is completely backward-compatible—existing clients only send binary after auth and ignore unrecognized JSON msg.kind values (StrataClient.ts:891-913).
+UI Safety (LiveTunnelView.tsx:140-141): LiveTunnelView.tsx reads snapshot.serverState?.streams solely to find s.kind === 'audio' && s.downloadReady. Including (or exposing separately) semantic-stream entries will not break existing UI components.
+Brain Admission (CentralBrain.ts:35, 132-158, 424-573): Add 'semantic-stream' to OperationKind and CONCURRENCY_MATRIX as concurrent/adapted with file-transfer and voice-record so a long-lived semantic stream never blocks bulk uploads or mic capture.
+6. Is a 256-Frame Sliding Window Appropriate for Strata's Architecture?
+Verdict: YES — 256 frames is a strong fit for Strata's memory and replay envelope, PROVIDED it uses keyframe-pinned ring eviction and bounds fecBlocks + byte usage alongside frame count.
+Quantitative Fit Against Actual Strata Buffers
+Anti-Replay Headroom (server.ts:795-800):
+session.seenFrameKeys caps at 12,000 entries keyed by ${streamId}:${globalSeq}:${type}:${pathSlot}.
+With 3-path mirroring (DATA + 2× MIRROR_DUP) + XOR-FEC parity (k=3), each semantic frame inserts ~3.33–4 replay keys.
+256 frames × 4 keys = 1,024 keys (8.5% of the 12,000-key replay window), leaving >10× headroom for concurrent file/probe traffic without premature replay-key eviction.
+Memory Footprint vs MAX_TRANSFER_BYTES (12 MB) & MAX_SESSIONS (64):
+Typical SemantLink SL/SD/SA payloads are ~120 B–4 KB (semantlink.rs:28); 256 frames ≈ 32 KB–1 MB per stream (even worst-case 16 KB/frame = 4 MB, 3× below the 12 MB transfer cap).
+Across MAX_SESSIONS = 64 (server.ts:57), adding a hard byte cap per semantic stream (e.g. 4 MB or 8 MB alongside the 256-frame count cap) guarantees bounded Node RSS even if a caller sends near-64 KB shards.
+Latency / Failover Coverage:
+At 10–30 fps, 256 frames covers 8.5–25.6 seconds of history—more than sufficient to absorb LEO SATCOM RTT spikes (145–600 ms), 5G→SATCOM handoffs, and multi-path out-of-order arrival.
+Three Architectural Requirements for the Eviction Strategy
+Do NOT use naive pure-FIFO eviction alone (breaks SceneStateStore):
+If a low-motion scene sends 1 SL keyframe followed by >255 SD deltas, pure FIFO evicts the SL base frame while retaining undecodable SD deltas.
+Recommended strategy: Maintain a 256-frame sliding ring (chunks + ordered metadata) PLUS a separately pinned latestKeyframe: { seq, bytes, receivedAt } (SL magic 0x53 0x4C) that is never evicted until superseded by a newer SL keyframe. If a receiver joins late or detects a gap before the pinned SL, it can bootstrap immediately from latestKeyframe or emit a PLI request over /ws/strata.
+Co-evict stream.fecBlocks (server.ts:83, 858-894):
+Currently stream.fecBlocks is never pruned during a stream's lifetime. On a persistent semantic-stream, fecBlocks must also be bounded (e.g., keep only the most recent 64–128 blocks, or evict blocks whose baseSeq + k fell behind the 256-frame window) to prevent an unbounded memory leak.
+Whole-Frame Boundary Preservation:
+Prefer 1 semantic frame (SL/SD/SA) per STRA shard when payload <= 1,100 B (UDP) or <= 65,535 B (WS/HTTP). If a large 16-bit SL keyframe ever spans multiple shards, track frame boundaries (FLAG_FIN / message grouping) so eviction drops complete semantic frames rather than partial shards.
+Audit complete. Ready for your review and approval before making any Phase 1 implementation changes.

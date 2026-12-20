@@ -8,13 +8,25 @@ import {
   tryReconstructMissingShard,
 } from '../../semantlink-v2/strata-integration/strataWireCompat.ts';
 import type { StrataPathSlotCode } from '../../semantlink-v2/strata-integration/strataWireCompat.ts';
-import { buildStrataLinkHint } from '../../semantlink-v2/strata-integration/StrataSemanticAdapter.ts';
+import {
+  INTEGRATION_CONTRACT_VERSION,
+  PLI_MIN_INTERVAL_MS,
+  SEMANTIC_STREAM_DEFAULT_ID,
+  buildStrataLinkHint,
+  isValidSemanticStreamId,
+  mapStrataBrainModeToSemantLink,
+} from '../../semantlink-v2/strata-integration/StrataSemanticAdapter.ts';
+import type {
+  PliReason,
+  StrataTelemetryMessage,
+} from '../../semantlink-v2/strata-integration/StrataSemanticAdapter.ts';
 import {
   SceneStateStore,
   decodeSemanticFrame,
   encodeAudioFrame,
   encodeDeltaFrame,
   encodeVisualFrame,
+  normalizeQuantizationBits,
   peekFrameMagic,
   renderSceneSvg,
   unwrapWireEnvelope,
@@ -33,9 +45,11 @@ import type {
   StrataDispatchPolicy,
   StrataLiveBroadcastEvent,
   StrataPathStatus,
+  StrataPliRequest,
   StrataReceiverInitPayload,
   StrataSelfTestCheck,
   StrataSelfTestResult,
+  StrataSemanticStreamMode,
   StrataTransmitResult,
   StrataTransmittedFrameLog,
 } from './strataBridgeTypes.ts';
@@ -128,8 +142,28 @@ export class StrataBridgeController {
   }
   private remoteDecodeStore = new SceneStateStore(64);
   private nextGlobalSeq = 1;
-  private nextRemoteStreamId = 2;
+  private nextRemoteStreamId = 10; // Reserved 2..9 for semantic-stream; >=10 for file-fallback
   private nextBlockId = 1;
+  private remoteSemanticStreamSupported = false;
+  private semanticStreamId: number = SEMANTIC_STREAM_DEFAULT_ID;
+  private remoteControlWs: WebSocket | null = null;
+  private remoteTelemetryTimer: ReturnType<typeof setInterval> | null = null;
+  private liveRemoteTelemetry: {
+    operationalMode: StrataBrainMode;
+    recommendedQuantizationBits: 8 | 12 | 16;
+    activePathCount: number;
+    estimatedLossPct: number | null;
+    avgRttMs: number | null;
+    receivedAtMs: number;
+  } | null = null;
+  private latestRawKeyframe: {
+    payload: Uint8Array;
+    streamSeq: number;
+    safetyLayer?: StrataLiveBroadcastEvent['safetyLayer'];
+  } | null = null;
+  private lastPliByStream = new Map<number, number>();
+  private pliRequestsHandled = 0;
+  private lastPliAt: string | null = null;
   private lastError: string | null = null;
   private encryptionEnabled = true;
   private encryptionPassphrase: string = crypto.randomBytes(16).toString('hex');
@@ -295,18 +329,297 @@ export class StrataBridgeController {
     return 'normal';
   }
 
+  private getFreshLiveTelemetry() {
+    if (!this.liveRemoteTelemetry) return null;
+    if (Date.now() - this.liveRemoteTelemetry.receivedAtMs > 15000) return null;
+    return this.liveRemoteTelemetry;
+  }
+
+  private cleanupRemoteTelemetryChannels(): void {
+    if (this.remoteTelemetryTimer) {
+      clearInterval(this.remoteTelemetryTimer);
+      this.remoteTelemetryTimer = null;
+    }
+    if (this.remoteControlWs) {
+      try {
+        this.remoteControlWs.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.remoteControlWs = null;
+    }
+    this.liveRemoteTelemetry = null;
+  }
+
+  private applyIncomingTelemetry(msg: Partial<StrataTelemetryMessage>): void {
+    const mode = mapStrataBrainModeToSemantLink(msg.operationalMode);
+    const activePaths =
+      typeof msg.activePathCount === 'number' && Number.isFinite(msg.activePathCount)
+        ? Math.max(0, Math.round(msg.activePathCount))
+        : this.getActivePaths().length;
+    const recBits =
+      typeof msg.recommendedQuantizationBits === 'number'
+        ? normalizeQuantizationBits(msg.recommendedQuantizationBits)
+        : (buildStrataLinkHint(mode, activePaths).preferredQuantizationBits ??
+            (mode === 'congested' ? 12 : 16));
+    this.liveRemoteTelemetry = {
+      operationalMode: mode,
+      recommendedQuantizationBits: recBits,
+      activePathCount: activePaths,
+      estimatedLossPct:
+        typeof msg.estimatedLossPct === 'number' && Number.isFinite(msg.estimatedLossPct)
+          ? Number(msg.estimatedLossPct.toFixed(2))
+          : null,
+      avgRttMs:
+        typeof msg.avgRttMs === 'number' && Number.isFinite(msg.avgRttMs)
+          ? Math.round(msg.avgRttMs)
+          : null,
+      receivedAtMs: Date.now(),
+    };
+  }
+
+  private startRemoteTelemetryChannels(): void {
+    this.cleanupRemoteTelemetryChannels();
+    if (this.mode !== 'remote' || !this.connected || !this.strataUrl || !this.cid || !this.token) {
+      return;
+    }
+
+    const pollIntrospect = async () => {
+      if (this.mode !== 'remote' || !this.connected || !this.cid || !this.token) return;
+      try {
+        const res = await fetch(`${this.strataUrl}/api/strata/introspect`, {
+          method: 'GET',
+          headers: {
+            'x-strata-cid': this.cid,
+            Authorization: `Bearer ${this.token}`,
+          },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          recommendedQuantizationBits?: number;
+          operationalMode?: string;
+          activePathCount?: number;
+          estimatedLossPct?: number;
+          avgRttMs?: number;
+        };
+        if (
+          typeof data.recommendedQuantizationBits === 'number' ||
+          typeof data.operationalMode === 'string'
+        ) {
+          this.applyIncomingTelemetry({
+            operationalMode: (data.operationalMode as StrataBrainMode | undefined) ?? this.computeBrainMode(),
+            recommendedQuantizationBits: data.recommendedQuantizationBits ?? 16,
+            activePathCount: data.activePathCount ?? this.getActivePaths().length,
+            estimatedLossPct: data.estimatedLossPct,
+            avgRttMs: data.avgRttMs,
+          });
+        }
+      } catch {
+        // Non-fatal background telemetry poll
+      }
+    };
+
+    void pollIntrospect();
+    this.remoteTelemetryTimer = setInterval(() => {
+      void pollIntrospect();
+    }, 4000);
+
+    // Optional live WebSocket control channel (/ws/strata) for push telemetry & PLI backchannel
+    if (typeof globalThis.WebSocket === 'function') {
+      try {
+        const wsUrl = `${this.strataUrl.replace(/^http/i, 'ws')}/ws/strata`;
+        const ws = new globalThis.WebSocket(wsUrl);
+        this.remoteControlWs = ws;
+        ws.addEventListener('open', () => {
+          if (this.cid && this.token) {
+            ws.send(
+              JSON.stringify({
+                cid: this.cid,
+                token: this.token,
+                pathSlot: 0,
+                role: 'sender',
+                subscribeStreams: [this.semanticStreamId],
+              })
+            );
+          }
+        });
+        ws.addEventListener('message', (evt) => {
+          if (typeof evt.data !== 'string') return;
+          try {
+            const msg = JSON.parse(evt.data) as {
+              kind?: string;
+              streamId?: number;
+              missingBaseSeq?: number;
+              lastGoodSeq?: number;
+              reason?: PliReason;
+              operationalMode?: string;
+              recommendedQuantizationBits?: number;
+              activePathCount?: number;
+              estimatedLossPct?: number;
+              avgRttMs?: number;
+            };
+            if (msg.kind === 'telemetry') {
+              this.applyIncomingTelemetry({
+                operationalMode: msg.operationalMode as StrataBrainMode | undefined,
+                recommendedQuantizationBits: msg.recommendedQuantizationBits,
+                activePathCount: msg.activePathCount,
+                estimatedLossPct: msg.estimatedLossPct,
+                avgRttMs: msg.avgRttMs,
+              });
+            } else if (msg.kind === 'pli' && typeof msg.streamId === 'number') {
+              void this.triggerPliKeyframeRefresh({
+                streamId: msg.streamId,
+                missingBaseSeq: Number(msg.missingBaseSeq) || 0,
+                lastGoodSeq: Number(msg.lastGoodSeq) || 0,
+                reason:
+                  msg.reason === 'decode-error' || msg.reason === 'late-join'
+                    ? msg.reason
+                    : 'missing-keyframe',
+              });
+            }
+          } catch {
+            // Ignore malformed JSON frames
+          }
+        });
+        ws.addEventListener('error', () => {
+          // Non-fatal; HTTP polling remains active
+        });
+      } catch {
+        // Ignore WS construction failure
+      }
+    }
+  }
+
+  private async triggerPliKeyframeRefresh(req: StrataPliRequest): Promise<{
+    ok: boolean;
+    status: number;
+    retransmittedKeyframeSeq?: number | null;
+    error?: string;
+  }> {
+    if (!isValidSemanticStreamId(req.streamId)) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Invalid semantic streamId ${req.streamId}; must be within reserved range 2..9.`,
+      };
+    }
+    if (
+      !Number.isInteger(req.missingBaseSeq) ||
+      req.missingBaseSeq < 0 ||
+      !Number.isInteger(req.lastGoodSeq) ||
+      req.lastGoodSeq < 0
+    ) {
+      return { ok: false, status: 400, error: 'Invalid PLI sequence parameters.' };
+    }
+    const now = Date.now();
+    const lastTs = this.lastPliByStream.get(req.streamId) ?? 0;
+    if (now - lastTs < PLI_MIN_INTERVAL_MS) {
+      return {
+        ok: false,
+        status: 429,
+        error: `PLI rate limit exceeded (max 1 per ${PLI_MIN_INTERVAL_MS}ms per stream).`,
+      };
+    }
+    this.lastPliByStream.set(req.streamId, now);
+    this.pliRequestsHandled += 1;
+    this.lastPliAt = new Date(now).toISOString();
+
+    // Forward PLI to remote Strata WS when connected
+    if (this.remoteControlWs && this.remoteControlWs.readyState === 1) {
+      try {
+        this.remoteControlWs.send(
+          JSON.stringify({
+            kind: 'pli',
+            contractVersion: INTEGRATION_CONTRACT_VERSION,
+            streamId: req.streamId,
+            missingBaseSeq: req.missingBaseSeq,
+            lastGoodSeq: req.lastGoodSeq,
+            reason: req.reason,
+          })
+        );
+      } catch {
+        // Ignore transient WS send error
+      }
+    }
+
+    // Immediately retransmit pinned SL keyframe if cached locally
+    if (this.latestRawKeyframe && this.connected && this.getActivePaths().length > 0) {
+      try {
+        const tx = await this.transmitSemanticPayload({
+          rawOrEnvelopedBytes: this.latestRawKeyframe.payload,
+          envelope: 'raw',
+          policy: 'mirror',
+          streamSeq: this.latestRawKeyframe.streamSeq,
+          simulatePathDrop: false,
+          safetyLayer: this.latestRawKeyframe.safetyLayer,
+        });
+        return {
+          ok: tx.ok,
+          status: 200,
+          retransmittedKeyframeSeq: this.latestRawKeyframe.streamSeq,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 500,
+          error: err instanceof Error ? err.message : 'Keyframe retransmit failed.',
+        };
+      }
+    }
+
+    return { ok: true, status: 200, retransmittedKeyframeSeq: null };
+  }
+
+  public async handleReceiverPli(
+    ticket: string,
+    req: StrataPliRequest
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    retransmittedKeyframeSeq?: number | null;
+    error?: string;
+  }> {
+    const rec = this.receiverTickets.get(ticket.trim());
+    if (!rec || rec.expiresAt < Date.now()) {
+      return { ok: false, status: 401, error: 'Invalid or expired receiver session ticket.' };
+    }
+    if (!this.cid || rec.cid !== this.cid) {
+      return { ok: false, status: 403, error: 'Receiver ticket CID does not match active session.' };
+    }
+    return this.triggerPliKeyframeRefresh(req);
+  }
+
   public getStatus(): StrataBridgeStatus {
-    const activePathCount = this.getActivePaths().length;
-    const operationalMode = this.computeBrainMode();
+    const liveTel = this.getFreshLiveTelemetry();
+    const activePathCount = liveTel ? liveTel.activePathCount : this.getActivePaths().length;
+    const operationalMode = liveTel ? liveTel.operationalMode : this.computeBrainMode();
     const hint = buildStrataLinkHint(operationalMode, activePathCount);
+    const semanticStreamMode: StrataSemanticStreamMode =
+      this.mode === 'local'
+        ? 'local-concentrator'
+        : this.remoteSemanticStreamSupported
+          ? 'persistent-semantic-stream'
+          : 'file-fallback';
+
     return {
       connected: this.connected,
       mode: this.mode,
       strataUrl: this.strataUrl,
       cid: this.cid,
       clientIp: this.clientIp,
+      contractVersion: INTEGRATION_CONTRACT_VERSION,
+      semanticStreamMode,
+      semanticStreamId: this.semanticStreamId,
+      telemetrySource: liveTel ? 'strata-live' : 'local-heuristic',
+      estimatedLossPct: liveTel ? liveTel.estimatedLossPct : null,
+      lastTelemetryAt: liveTel ? new Date(liveTel.receivedAtMs).toISOString() : null,
+      pliRequestsHandled: this.pliRequestsHandled,
+      lastPliAt: this.lastPliAt,
       operationalMode,
-      recommendedQuantizationBits: hint.preferredQuantizationBits ?? 12,
+      recommendedQuantizationBits: liveTel
+        ? liveTel.recommendedQuantizationBits
+        : (hint.preferredQuantizationBits ?? (operationalMode === 'congested' ? 12 : 16)),
       activePathCount,
       encryptionEnabled: this.encryptionEnabled,
       keyFingerprint:
@@ -322,8 +635,10 @@ export class StrataBridgeController {
   }
 
   public disconnect(): StrataBridgeStatus {
+    this.cleanupRemoteTelemetryChannels();
     this.connected = false;
     this.token = null;
+    this.remoteSemanticStreamSupported = false;
     this.lastError = null;
     for (const p of this.paths) {
       p.connected = false;
@@ -349,9 +664,12 @@ export class StrataBridgeController {
     this.lastError = null;
 
     if (options.mode === 'local') {
+      this.cleanupRemoteTelemetryChannels();
       this.mode = 'local';
       this.cid = generateCidHex();
       this.token = null;
+      this.remoteSemanticStreamSupported = false;
+      this.semanticStreamId = SEMANTIC_STREAM_DEFAULT_ID;
       this.clientIp = '127.0.0.1 (local STRA concentrator)';
       this.connected = true;
       this.paths = createInitialPaths(true);
@@ -374,6 +692,7 @@ export class StrataBridgeController {
     }
 
     // Remote Strata Concentrator handshake
+    this.cleanupRemoteTelemetryChannels();
     const validatedUrl = validateRemoteUrl(options.strataUrl || this.strataUrl);
     this.strataUrl = validatedUrl;
 
@@ -407,7 +726,9 @@ export class StrataBridgeController {
       this.paths = createInitialPaths(false);
       this.remoteDecodeStore.clear();
       this.nextGlobalSeq = 1;
-      this.nextRemoteStreamId = 2;
+      this.nextRemoteStreamId = 10;
+      this.semanticStreamId = SEMANTIC_STREAM_DEFAULT_ID;
+      this.remoteSemanticStreamSupported = false;
       this.nextBlockId = 1;
       this.totals = {
         semanticFramesSent: 0,
@@ -453,6 +774,36 @@ export class StrataBridgeController {
         throw new Error('Connected to Strata session, but all 3 path probes failed.');
       }
 
+      // Negotiate Contract v1.1.0 persistent kind:'semantic-stream' on reserved streamId=2;
+      // gracefully fall back to kind:'file' (streamId>=10) if connected to an older Strata server.
+      try {
+        const semInitRes = await fetch(`${validatedUrl}/api/strata/stream/init`, {
+          method: 'POST',
+          headers: {
+            'x-strata-cid': this.cid!,
+            Authorization: `Bearer ${this.token!}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            streamId: this.semanticStreamId,
+            expectedChunks: 0,
+            expectedBytes: 0,
+            kind: 'semantic-stream',
+            contractVersion: INTEGRATION_CONTRACT_VERSION,
+          }),
+          signal: AbortSignal.timeout(4000),
+        });
+        if (semInitRes.ok) {
+          const initJson = (await semInitRes.json().catch(() => ({}))) as { kind?: string };
+          if (initJson.kind === 'semantic-stream') {
+            this.remoteSemanticStreamSupported = true;
+          }
+        }
+      } catch {
+        this.remoteSemanticStreamSupported = false;
+      }
+
+      this.startRemoteTelemetryChannels();
       return this.getStatus();
     } catch (err) {
       this.connected = false;
@@ -505,6 +856,14 @@ export class StrataBridgeController {
     const magic = peekFrameMagic(payload);
     if (!magic) {
       throw new Error('Payload does not start with a valid SemantLink v2 magic header (SL, SD, or SA).');
+    }
+
+    if (magic === 'SL') {
+      this.latestRawKeyframe = {
+        payload: new Uint8Array(payload),
+        streamSeq: params.streamSeq ?? this.nextGlobalSeq,
+        safetyLayer: params.safetyLayer,
+      };
     }
 
     const result =
@@ -905,7 +1264,7 @@ export class StrataBridgeController {
       summary: fecRecovered
         ? `XOR-FEC recovered dropped shard on Path ${droppedPathSimulated}; ${encrypted ? 'AES-256-GCM + ' : ''}${magic} decoded`
         : droppedPathSimulated !== null
-          ? `MIRROR_DUP rescued dropped Path ${droppedPathSimulated} in 0 ms${encrypted ? ' (AES-256-GCM)' : ''}`
+          ? `MIRROR_DUP rescued dropped Path ${droppedPathSimulated} (zero-FEC-delay failover)${encrypted ? ' · AES-256-GCM' : ''}`
           : deduped
             ? `Delivered on ${pathsUsed.length} paths (${magic}${encrypted ? ' · AES-256-GCM' : ''}); deduped`
             : `Delivered ${magic} frame (${semanticPayload.byteLength} B -> ${strataTotalWireBytes} B STRA)`,
@@ -957,7 +1316,8 @@ export class StrataBridgeController {
     const cidHex = this.cid!;
     const token = this.token!;
     const baseUrl = this.strataUrl;
-    const streamId = this.nextRemoteStreamId++;
+    const persistentMode = this.remoteSemanticStreamSupported;
+    const streamId = persistentMode ? this.semanticStreamId : this.nextRemoteStreamId++;
     const authHeaders = {
       'x-strata-cid': cidHex,
       Authorization: `Bearer ${token}`,
@@ -969,27 +1329,30 @@ export class StrataBridgeController {
       : semanticPayload;
 
     const clientSha256 = sha256Hex(wirePayload);
-    const useFec = policy === 'fec' && activePaths.length >= 2 && wirePayload.byteLength >= 4;
+    const useFec =
+      !persistentMode && policy === 'fec' && activePaths.length >= 2 && wirePayload.byteLength >= 4;
     const expectedChunks = useFec ? 2 : 1;
 
-    // 1. Initialize binary stream on remote Strata Concentrator
-    const initRes = await fetch(`${baseUrl}/api/strata/stream/init`, {
-      method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        streamId,
-        expectedChunks,
-        expectedBytes: wirePayload.byteLength,
-        kind: 'file',
-        fileName: `semantlink-${magic.toLowerCase()}-seq${semanticSeq}${encrypted ? '.enc' : '.bin'}`,
-        mimeType: 'application/octet-stream',
-        clientSha256,
-      }),
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!initRes.ok) {
-      const txt = await initRes.text().catch(() => '');
-      throw new Error(`Remote Strata stream/init failed (${initRes.status}): ${txt.slice(0, 120)}`);
+    // 1. In file-fallback mode, initialize a per-frame binary stream on remote Strata
+    if (!persistentMode) {
+      const initRes = await fetch(`${baseUrl}/api/strata/stream/init`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          streamId,
+          expectedChunks,
+          expectedBytes: wirePayload.byteLength,
+          kind: 'file',
+          fileName: `semantlink-${magic.toLowerCase()}-seq${semanticSeq}${encrypted ? '.enc' : '.bin'}`,
+          mimeType: 'application/octet-stream',
+          clientSha256,
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!initRes.ok) {
+        const txt = await initRes.text().catch(() => '');
+        throw new Error(`Remote Strata stream/init failed (${initRes.status}): ${txt.slice(0, 120)}`);
+      }
     }
 
     let strataTotalWireBytes = 0;
@@ -1030,6 +1393,8 @@ export class StrataBridgeController {
       };
     };
 
+    const frameSeq = persistentMode ? this.nextGlobalSeq++ : 0;
+
     if (!useFec) {
       const primaryPath = activePaths[0];
       const secondaryPath = activePaths.length >= 2 ? activePaths[1] : null;
@@ -1039,7 +1404,7 @@ export class StrataBridgeController {
         pathSlot: primaryPath.slot as StrataPathSlotCode,
         cidHex,
         streamId,
-        globalSeq: 0,
+        globalSeq: frameSeq,
         blockId: 0,
         fecK: 1,
         shardIndex: 0,
@@ -1058,7 +1423,7 @@ export class StrataBridgeController {
           pathSlot: secondaryPath.slot as StrataPathSlotCode,
           cidHex,
           streamId,
-          globalSeq: 0,
+          globalSeq: frameSeq,
           blockId: 0,
           fecK: 1,
           shardIndex: 0,
@@ -1128,32 +1493,38 @@ export class StrataBridgeController {
       }
     }
 
-    // 2. Finalize on remote Strata server & verify bit-exact SHA-256
-    const finRes = await fetch(`${baseUrl}/api/strata/stream/${streamId}/finalize`, {
-      method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!finRes.ok) {
-      const txt = await finRes.text().catch(() => '');
-      throw new Error(`Remote Strata stream/finalize failed (${finRes.status}): ${txt.slice(0, 120)}`);
-    }
-    const finData = (await finRes.json()) as { ok?: boolean; verified?: boolean; serverSha256?: string };
-    const remoteSha256Verified = Boolean(finData.verified || finData.serverSha256 === clientSha256);
+    let remoteSha256Verified: boolean | null = null;
+    let verifiedWireBytes: Uint8Array = wirePayload;
 
-    // 3. Download reassembled binary frame back from remote Strata, decrypt AES-256-GCM, and decode
-    const dlRes = await fetch(`${baseUrl}/api/strata/stream/${streamId}/download`, {
-      method: 'GET',
-      headers: authHeaders,
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!dlRes.ok) {
-      throw new Error(`Remote Strata download failed (${dlRes.status})`);
+    if (!persistentMode) {
+      // 2. Finalize on remote Strata server & verify bit-exact SHA-256 (legacy file-fallback)
+      const finRes = await fetch(`${baseUrl}/api/strata/stream/${streamId}/finalize`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!finRes.ok) {
+        const txt = await finRes.text().catch(() => '');
+        throw new Error(`Remote Strata stream/finalize failed (${finRes.status}): ${txt.slice(0, 120)}`);
+      }
+      const finData = (await finRes.json()) as { ok?: boolean; verified?: boolean; serverSha256?: string };
+      remoteSha256Verified = Boolean(finData.verified || finData.serverSha256 === clientSha256);
+
+      // 3. Download reassembled binary frame back from remote Strata
+      const dlRes = await fetch(`${baseUrl}/api/strata/stream/${streamId}/download`, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!dlRes.ok) {
+        throw new Error(`Remote Strata download failed (${dlRes.status})`);
+      }
+      verifiedWireBytes = new Uint8Array(await dlRes.arrayBuffer());
     }
-    const downloadedBytes = new Uint8Array(await dlRes.arrayBuffer());
-    const plaintextBytes = isEncryptedWirePayload(downloadedBytes)
-      ? decryptWirePayload(downloadedBytes, this.encryptionPassphrase, cidHex)
-      : downloadedBytes;
+
+    const plaintextBytes = isEncryptedWirePayload(verifiedWireBytes)
+      ? decryptWirePayload(verifiedWireBytes, this.encryptionPassphrase, cidHex)
+      : verifiedWireBytes;
     const decoded = decodeSemanticFrame(plaintextBytes, 'raw');
     let reconstructedSvg: string | undefined;
     if (decoded.magic === 'SL') {
@@ -1180,11 +1551,11 @@ export class StrataBridgeController {
 
     const roundTripMs = Math.max(1, Number((performance.now() - t0).toFixed(1)));
     const entry: StrataTransmittedFrameLog = {
-      id: `REM-${streamId}-${semanticSeq}`,
+      id: persistentMode ? `SEM-${streamId}-${frameSeq}` : `REM-${streamId}-${semanticSeq}`,
       timestampIso: new Date().toISOString(),
       magic,
       streamId,
-      streamSeq: semanticSeq,
+      streamSeq: persistentMode ? frameSeq : semanticSeq,
       policy,
       semanticPayloadBytes: semanticPayload.byteLength,
       strataTotalWireBytes,
@@ -1198,7 +1569,9 @@ export class StrataBridgeController {
       remoteSha256Verified,
       roundTripMs,
       decodeMs: decoded.decodeMs,
-      summary: `Remote Strata verified SHA-256 (${remoteSha256Verified ? 'MATCH' : 'WARN'})${encrypted ? ' · AES-256-GCM' : ''} · ${roundTripMs} ms`,
+      summary: persistentMode
+        ? `Persistent semantic-stream #${streamId} seq=${frameSeq} (${magic}${encrypted ? ' · SE v1' : ''}) · ${roundTripMs} ms`
+        : `Remote Strata verified SHA-256 (${remoteSha256Verified ? 'MATCH' : 'WARN'})${encrypted ? ' · AES-256-GCM' : ''} · ${roundTripMs} ms`,
     };
 
     this.recentFrames = [entry, ...this.recentFrames].slice(0, 30);
@@ -1409,15 +1782,29 @@ export class StrataBridgeController {
       }
     }
 
-    // Check 4: AES-256-GCM Authenticated Encryption + 1-bit Tamper & Wrong-Key Rejection
+    // Check 4: AES-256-GCM Authenticated Encryption on a Genuine SA v2 Binary Frame
     {
       const t0 = performance.now();
       try {
-        const probePlain = new TextEncoder().encode('SL_FIELD_AUTH_PROOF');
+        const authSampleAudio: AudioFrameV2 = {
+          streamSeq: 904,
+          voiceName: 'Kore',
+          urgency: 'elevated',
+          speakingRateWpm: 148,
+          noiseSuppressedDb: 24,
+          prosodyStyle: 'Verified tactical check',
+          meaningText: 'AES-256-GCM authentic SemantLink frame integrity confirmed.',
+        };
+        const genuineSa = encodeAudioFrame(authSampleAudio, { envelope: 'raw' });
+        const probePlain = genuineSa.payloadBytes;
         const cidHex = this.cid || '0123456789abcdef';
         const enc = encryptWirePayload(probePlain, this.encryptionPassphrase, cidHex);
         const decOk = decryptWirePayload(enc, this.encryptionPassphrase, cidHex);
         const exactMatch = Buffer.compare(Buffer.from(probePlain), Buffer.from(decOk)) === 0;
+        const decodedAuth = decodeSemanticFrame(decOk, 'raw');
+        const semanticDecoded =
+          decodedAuth.magic === 'SA' &&
+          decodedAuth.frame.meaningText === authSampleAudio.meaningText;
 
         const tampered = new Uint8Array(enc);
         tampered[tampered.byteLength - 1] ^= 0x01;
@@ -1435,61 +1822,14 @@ export class StrataBridgeController {
           wrongKeyRejected = true;
         }
 
-        const passed = exactMatch && tamperRejected && wrongKeyRejected;
+        const passed = exactMatch && semanticDecoded && tamperRejected && wrongKeyRejected;
         checks.push({
           id: 'aes-gcm-auth',
           name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
           passed,
           durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
           detail: passed
-            ? `32B SE v1 header (96-bit IV + 128-bit GCM tag); 1-bit tamper & wrong key both rejected`
-            : 'AES-256-GCM authentication check failed',
-        });
-      } catch (err) {
-        checks.push({
-          id: 'aes-gcm-auth',
-          name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
-          passed: false,
-          durationMs: Number((performance.now() - t0).toFixed(2)),
-          detail: err instanceof Error ? err.message : 'Failed',
-        });
-      }
-    }
-
-    // Check 4: AES-256-GCM Authenticated Encryption + 1-bit Tamper & Wrong-Key Rejection
-    {
-      const t0 = performance.now();
-      try {
-        const probePlain = new TextEncoder().encode('SL_FIELD_AUTH_PROOF');
-        const cidHex = this.cid || '0123456789abcdef';
-        const enc = encryptWirePayload(probePlain, this.encryptionPassphrase, cidHex);
-        const decOk = decryptWirePayload(enc, this.encryptionPassphrase, cidHex);
-        const exactMatch = Buffer.compare(Buffer.from(probePlain), Buffer.from(decOk)) === 0;
-
-        const tampered = new Uint8Array(enc);
-        tampered[tampered.byteLength - 1] ^= 0x01;
-        let tamperRejected = false;
-        try {
-          decryptWirePayload(tampered, this.encryptionPassphrase, cidHex);
-        } catch {
-          tamperRejected = true;
-        }
-
-        let wrongKeyRejected = false;
-        try {
-          decryptWirePayload(enc, `${this.encryptionPassphrase}-wrong`, cidHex);
-        } catch {
-          wrongKeyRejected = true;
-        }
-
-        const passed = exactMatch && tamperRejected && wrongKeyRejected;
-        checks.push({
-          id: 'aes-gcm-auth',
-          name: 'AES-256-GCM Encryption, Tamper & Wrong-Key Rejection',
-          passed,
-          durationMs: Math.max(0.2, Number((performance.now() - t0).toFixed(2))),
-          detail: passed
-            ? `32B SE v1 header (96-bit IV + 128-bit GCM tag); 1-bit tamper & wrong key both rejected`
+            ? `${probePlain.byteLength}B SA v2 -> ${enc.byteLength}B SE v1 (AES-256-GCM); decoded OK, 1-bit tamper & wrong key rejected`
             : 'AES-256-GCM authentication check failed',
         });
       } catch (err) {

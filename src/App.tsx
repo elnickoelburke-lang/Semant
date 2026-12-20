@@ -1,10 +1,17 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QrCode, Radio, Square } from 'lucide-react';
-import type { BenchmarkRun, CodecEngineMode, RFChannelConfig, SafetyLayerProof } from './types/codec';
+import type {
+  BenchmarkRun,
+  CodecEngineMode,
+  QuantizationBits,
+  RFChannelConfig,
+  SafetyLayerProof,
+} from './types/codec';
 import type {
   StrataBridgeMode,
   StrataBridgeStatus,
   StrataDispatchPolicy,
+  StrataLinkHint,
   StrataSelfTestResult,
 } from './lib/strataBridgeTypes';
 import { REFERENCE_BENCHMARKS, formatBytes } from './lib/rfPhysics';
@@ -69,6 +76,12 @@ export default function App() {
     spectrumSliceMhz: 20,
     quantizationBits: 12,
   });
+  const preferredQuantRef = useRef<QuantizationBits>(12);
+
+  const handleChangeRf = useCallback((next: RFChannelConfig) => {
+    preferredQuantRef.current = next.quantizationBits;
+    setRfConfig(next);
+  }, []);
 
   const [liveSummary, setLiveSummary] = useState({
     rawBytes: 2764800,
@@ -183,14 +196,44 @@ export default function App() {
     };
   }, [isNativeApp]);
 
-  // Adaptive quantization sync: when Strata Brain degrades (<=1 path), drop coordinate bits automatically
+  // Adaptive quantization sync: cap coordinate bits under congestion/degradation without clobbering manual 16-bit in normal mode
   useEffect(() => {
     if (!adaptiveQuantSync || !strataStatus?.connected) return;
-    const recBits = strataStatus.recommendedQuantizationBits;
+    const mode = strataStatus.operationalMode;
+    const ceiling = strataStatus.recommendedQuantizationBits;
+    const preferred = preferredQuantRef.current;
+    const targetBits: QuantizationBits =
+      mode === 'survival' || mode === 'degraded'
+        ? 8
+        : mode === 'congested'
+          ? (Math.min(preferred, Math.min(ceiling, 12)) as QuantizationBits)
+          : (Math.min(preferred, ceiling) as QuantizationBits);
     setRfConfig((prev) =>
-      prev.quantizationBits === recBits ? prev : { ...prev, quantizationBits: recBits }
+      prev.quantizationBits === targetBits ? prev : { ...prev, quantizationBits: targetBits }
     );
-  }, [adaptiveQuantSync, strataStatus?.connected, strataStatus?.recommendedQuantizationBits]);
+  }, [
+    adaptiveQuantSync,
+    strataStatus?.connected,
+    strataStatus?.operationalMode,
+    strataStatus?.recommendedQuantizationBits,
+  ]);
+
+  const strataLinkHint = useMemo<StrataLinkHint | undefined>(() => {
+    if (!adaptiveQuantSync || !strataStatus?.connected) return undefined;
+    const mode = strataStatus.operationalMode;
+    return {
+      operationalMode: mode,
+      preferredQuantizationBits:
+        mode === 'normal' ? undefined : strataStatus.recommendedQuantizationBits,
+      effectiveCapacityKbps: rfConfig.bandwidthKbps,
+    };
+  }, [
+    adaptiveQuantSync,
+    strataStatus?.connected,
+    strataStatus?.operationalMode,
+    strataStatus?.recommendedQuantizationBits,
+    rfConfig.bandwidthKbps,
+  ]);
 
   const handleStrataConnect = useCallback(
     async (options: { mode: StrataBridgeMode; strataUrl?: string; cid?: string; token?: string }) => {
@@ -702,7 +745,7 @@ export default function App() {
         {activeTab === 'visual' && (
           <VisualCodecLab
             rfConfig={rfConfig}
-            onChangeRf={setRfConfig}
+            onChangeRf={handleChangeRf}
             triggerNonce={triggerNonce}
             goLiveNonce={goLiveNonce}
             stopLiveNonce={stopLiveNonce}
@@ -711,13 +754,14 @@ export default function App() {
             onLiveMetricsChange={setLiveSummary}
             onSemanticFrameEncoded={handleSemanticFrameEncoded}
             engineMode={engineMode}
+            strataLinkHint={strataLinkHint}
           />
         )}
 
         {activeTab === 'audio' && (
           <AudioCodecLab
             rfConfig={rfConfig}
-            onChangeRf={setRfConfig}
+            onChangeRf={handleChangeRf}
             triggerNonce={triggerNonce}
             onRecordBenchmark={handleRecordBenchmark}
             onLiveMetricsChange={setLiveSummary}
@@ -766,7 +810,7 @@ export default function App() {
         )}
 
         {activeTab === 'spectrum' && (
-          <SpectrumLab rfConfig={rfConfig} onChangeRf={setRfConfig} />
+          <SpectrumLab rfConfig={rfConfig} onChangeRf={handleChangeRf} />
         )}
 
         {activeTab === 'benchmarks' && (
