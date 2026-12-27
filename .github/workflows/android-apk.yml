@@ -1,17 +1,65 @@
-name: Build SemantLink Offline Android APK
+name: SemantLink v2 Zero-Cost CI & Android Verification APK
 
 on:
   push:
     branches: [main, master]
     tags: ['v*']
+  pull_request:
+    branches: [main, master]
   workflow_dispatch:
+    inputs:
+      run_emulator_smoke:
+        description: 'Run optional free-tier Android API 34 emulator smoke test (labels output as emulator, never physical-device)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  build-android-apk:
+  verify-semantlink-suites:
+    name: Automated Typecheck, Build & Contract v1.1.0 Suites
     runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Run zero-cost verification suite (JSON + Markdown reports)
+        run: npm run verify:ci
+
+      - name: Validate ADB verification script syntax
+        run: bash -n scripts/adb-verify-device.sh
+
+      - name: Upload CI verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantlink-ci-verification-reports
+          path: |
+            verification-reports/semantlink-verification-report.json
+            verification-reports/SEMANTLINK_VERIFICATION_SUMMARY.md
+          retention-days: 30
+
+  build-android-apk:
+    name: Build SemantLink Device 2 Verification APK (Gradle)
+    runs-on: ubuntu-latest
+    needs: [verify-semantlink-suites]
 
     steps:
       - name: Checkout repository
@@ -28,6 +76,16 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -59,20 +117,97 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Prepare APK artifact
+      - name: Prepare Verification APK, Checksums & ADB Tester Kit
         run: |
           mkdir -p release-apk
           cp android/app/build/outputs/apk/debug/app-debug.apk release-apk/SemantLink-android.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-apk/SemantLink-device2-verify-debug.apk
+          cp scripts/adb-verify-device.sh release-apk/adb-verify-device.sh
+          chmod +x release-apk/adb-verify-device.sh
+          if [ -f docs/ZERO_COST_PHYSICAL_VERIFICATION.md ]; then
+            cp docs/ZERO_COST_PHYSICAL_VERIFICATION.md release-apk/ZERO_COST_PHYSICAL_VERIFICATION.md
+          fi
+          (cd release-apk && sha256sum SemantLink-android.apk SemantLink-device2-verify-debug.apk adb-verify-device.sh > SHA256SUMS.txt)
+          cat release-apk/SHA256SUMS.txt
 
-      - name: Upload SemantLink Android APK
+      - name: Append APK build notice to GitHub Step Summary
+        run: |
+          {
+            echo "## Android Verification APK Build (automated-ci)"
+            echo ""
+            echo "- **APK:** \`SemantLink-device2-verify-debug.apk\` (package \`com.semantlink.field\`)"
+            echo "- **Evidence Level:** \`automated-ci\` (compiled on GitHub Actions Ubuntu; physical hardware install still required)"
+            echo "- **SHA-256:**"
+            echo '```'
+            cat release-apk/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SemantLink Android APK (Backward-Compatible Artifact)
         uses: actions/upload-artifact@v4
         with:
           name: SemantLink-android-apk
           path: release-apk/SemantLink-android.apk
           retention-days: 30
 
-      - name: Attach APK to GitHub Release (on version tag)
+      - name: Upload Complete Device 2 Physical Verification Kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: SemantLink-device2-verification-kit
+          path: release-apk/
+          retention-days: 30
+
+      - name: Attach APK & Verification Kit to GitHub Release (on version tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-apk/SemantLink-android.apk
+          files: |
+            release-apk/SemantLink-android.apk
+            release-apk/SemantLink-device2-verify-debug.apk
+            release-apk/SHA256SUMS.txt
+            release-apk/adb-verify-device.sh
+
+  emulator-smoke-test:
+    name: Optional Android API 34 Emulator Smoke Test (emulator level only)
+    runs-on: ubuntu-latest
+    needs: [build-android-apk]
+    if: github.event_name == 'workflow_dispatch' && inputs.run_emulator_smoke == true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Device 2 Verification Kit
+        uses: actions/download-artifact@v4
+        with:
+          name: SemantLink-device2-verification-kit
+          path: release-apk
+
+      - name: Enable KVM for hardware-accelerated free-tier emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run APK boot & ADB diagnostic check on Android API 34 Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            chmod +x scripts/adb-verify-device.sh
+            ./scripts/adb-verify-device.sh \
+              --install release-apk/SemantLink-device2-verify-debug.apk \
+              --out-dir emulator-reports \
+              --stability-sec 15
+
+      - name: Upload Emulator Smoke Test Evidence (Strictly Labeled emulator)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantlink-emulator-smoke-evidence
+          path: emulator-reports/
+          retention-days: 30

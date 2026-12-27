@@ -2,7 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  ClipboardCheck,
   Copy,
+  Download,
+  FileText,
   KeyRound,
   Lock,
   QrCode,
@@ -40,6 +43,19 @@ import {
   decryptSeV1PayloadBrowser,
   encryptSeV1PayloadBrowser,
 } from '../lib/browserWireCrypto';
+import {
+  PENDING_PHYSICAL_HARDWARE_TESTS,
+  VERIFICATION_CONTRACT_VERSION,
+  VERIFICATION_REPORT_SCHEMA_VERSION,
+  redactSensitiveText,
+  renderVerificationMarkdown,
+  sanitizeEndpointOrigin,
+} from '../lib/verificationReport';
+import type {
+  CanonicalVerificationReport,
+  EvidenceLevel,
+  VerificationCheckItem,
+} from '../lib/verificationReport';
 
 interface LiveReceiverPanelProps {
   defaultCid: string;
@@ -100,6 +116,17 @@ export function LiveReceiverPanel({
   const [directTelemetry, setDirectTelemetry] = useState<NormalizedStrataTelemetry | null>(null);
   const [syncingCursor, setSyncingCursor] = useState<boolean>(false);
   const [localCryptoCheckBusy, setLocalCryptoCheckBusy] = useState<boolean>(false);
+
+  // Two-Device Physical Verification Mode state (zero secrets stored or exported)
+  const [verifyModeOpen, setVerifyModeOpen] = useState<boolean>(false);
+  const [verifyEvidenceLevel, setVerifyEvidenceLevel] = useState<EvidenceLevel>('simulated');
+  const [verifyTesterLabel, setVerifyTesterLabel] = useState<string>('');
+  const [verifyDeviceDesc, setVerifyDeviceDesc] = useState<string>('');
+  const [verifyRadios, setVerifyRadios] = useState<string>('Wi-Fi + 5G/LTE');
+  const [verifyNotes, setVerifyNotes] = useState<string>('');
+  const [verifyDevice1DisconnectOk, setVerifyDevice1DisconnectOk] = useState<boolean>(false);
+  const [verifyCursorSyncedOnce, setVerifyCursorSyncedOnce] = useState<boolean>(false);
+  const [copiedVerifyMd, setCopiedVerifyMd] = useState<boolean>(false);
 
   const [showSafetyLayer, setShowSafetyLayer] = useState<boolean>(true);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(true);
@@ -312,6 +339,7 @@ export function LiveReceiverPanel({
       const res = await rec.syncMissedFrames();
       setDirectStats(rec.getStats());
       if (res.ok) {
+        setVerifyCursorSyncedOnce(true);
         setStatusNotice(
           `Cursor sync complete (HTTP ${res.status}): ${res.fetchedCount} frame${
             res.fetchedCount === 1 ? '' : 's'
@@ -324,6 +352,234 @@ export function LiveReceiverPanel({
       setSyncingCursor(false);
     }
   }, []);
+
+  const buildTwoDeviceReport = useCallback((): CanonicalVerificationReport => {
+    const stats = directStats;
+    const wsAuthed = connState === 'connected' || (stats?.framesReceived ?? 0) > 0;
+    const seDecrypted = (stats?.framesDecrypted ?? 0) > 0;
+    const slDecoded = (stats?.visualKeyframesDecoded ?? 0) > 0;
+    const sdDecoded = (stats?.visualDeltasDecoded ?? 0) > 0;
+    const saDecoded = (stats?.audioFramesDecoded ?? 0) > 0;
+    const telemetrySeen = directTelemetry !== null;
+    const pliSent = (stats?.pliRequestsSent ?? 0) > 0;
+    const cursorVerified = verifyCursorSyncedOnce || (stats?.cursorFramesRecovered ?? 0) > 0;
+    const d1Survived = verifyDevice1DisconnectOk;
+
+    const checks: VerificationCheckItem[] = [
+      {
+        id: 'D2-WS-AUTH',
+        name: 'Direct /ws/strata Receiver Authentication',
+        category: 'receiver',
+        evidenceLevel: verifyEvidenceLevel,
+        status: wsAuthed ? 'passed' : 'pending-hardware',
+        summary: wsAuthed
+          ? `Authenticated to Strata stream #${streamIdInput} (state=${connState}).`
+          : 'Not yet observed in this session.',
+      },
+      {
+        id: 'D2-SE-DECRYPT',
+        name: 'Local SE v1 AES-256-GCM Decryption',
+        category: 'crypto',
+        evidenceLevel: verifyEvidenceLevel,
+        status: seDecrypted ? 'passed' : 'pending-hardware',
+        summary: `${stats?.framesDecrypted ?? 0} decrypted, ${stats?.decryptFailures ?? 0} GCM failures.`,
+      },
+      {
+        id: 'D2-SL-KEYFRAME',
+        name: 'SL Keyframe Visual Reconstruction',
+        category: 'codec',
+        evidenceLevel: verifyEvidenceLevel,
+        status: slDecoded ? 'passed' : 'pending-hardware',
+        summary: `${stats?.visualKeyframesDecoded ?? 0} SL keyframes decoded.`,
+      },
+      {
+        id: 'D2-SD-DELTA',
+        name: 'SD Delta State Sequencing',
+        category: 'codec',
+        evidenceLevel: verifyEvidenceLevel,
+        status: sdDecoded ? 'passed' : 'pending-hardware',
+        summary: `${stats?.visualDeltasDecoded ?? 0} SD deltas applied.`,
+      },
+      {
+        id: 'D2-SA-AUDIO',
+        name: 'SA Survival Audio Reconstruction',
+        category: 'codec',
+        evidenceLevel: verifyEvidenceLevel,
+        status: saDecoded ? 'passed' : 'pending-hardware',
+        summary: `${stats?.audioFramesDecoded ?? 0} SA survival-audio frames decoded.`,
+      },
+      {
+        id: 'D2-TELEMETRY',
+        name: 'Live Strata Telemetry Ingestion',
+        category: 'protocol',
+        evidenceLevel: verifyEvidenceLevel,
+        status: telemetrySeen ? 'passed' : 'pending-hardware',
+        summary: directTelemetry
+          ? `mode=${directTelemetry.operationalMode}, q=${directTelemetry.recommendedQuantizationBits}b, paths=${directTelemetry.activePathCount ?? 0}, loss=${directTelemetry.estimatedLossPct ?? 0}%.`
+          : 'No telemetry frame received yet.',
+      },
+      {
+        id: 'D2-PLI',
+        name: 'Authenticated Rate-Limited PLI Request',
+        category: 'protocol',
+        evidenceLevel: verifyEvidenceLevel,
+        status: pliSent ? 'passed' : 'pending-hardware',
+        summary: `${stats?.pliRequestsSent ?? 0} authenticated PLI requests sent.`,
+      },
+      {
+        id: 'D2-CURSOR-SYNC',
+        name: 'Authenticated HTTP Cursor Fallback Sync',
+        category: 'receiver',
+        evidenceLevel: verifyEvidenceLevel,
+        status: cursorVerified ? 'passed' : 'pending-hardware',
+        summary: `${stats?.cursorFramesRecovered ?? 0} missed frames recovered via cursor endpoint.`,
+      },
+      {
+        id: 'D2-INDEPENDENT-D1-OFF',
+        name: 'Device 2 Continuity After Device 1 Disconnect',
+        category: 'two-device-e2e',
+        evidenceLevel: verifyEvidenceLevel,
+        status: d1Survived ? 'passed' : 'pending-hardware',
+        summary: d1Survived
+          ? 'Tester confirmed Device 2 stayed connected and decoded independently after Device 1 disconnected.'
+          : 'Awaiting tester confirmation of Device 1 disconnect test.',
+      },
+    ];
+
+    const passed = checks.filter((c) => c.status === 'passed').length;
+    const failed = checks.filter((c) => c.status === 'failed').length;
+    const pendingHardware = checks.filter((c) => c.status === 'pending-hardware').length;
+    const isPhysicalClaimed =
+      verifyEvidenceLevel === 'physical-device' &&
+      verifyDeviceDesc.trim().length > 0 &&
+      passed > 0;
+
+    return {
+      reportSchemaVersion: VERIFICATION_REPORT_SCHEMA_VERSION,
+      contractVersion: VERIFICATION_CONTRACT_VERSION,
+      repository: 'semantlink-v2',
+      reportKind: 'two-device-receiver-session',
+      generatedAtIso: new Date().toISOString(),
+      runtimeEnvironment: {
+        platform: isNativeApp ? 'android-capacitor' : 'web-browser',
+        isCi: false,
+        isNativeCapacitor: isNativeApp,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+      },
+      evidenceClassification: {
+        highestVerifiedLevel: verifyEvidenceLevel,
+        includesPhysicalHardwareEvidence: isPhysicalClaimed,
+        physicalHardwareClaimed: isPhysicalClaimed,
+        honestyNotice: isPhysicalClaimed
+          ? `Tester declared physical-device evidence on "${redactSensitiveText(
+              verifyDeviceDesc.trim()
+            )}" (${passed}/${checks.length} two-device checks observed). Bearer tokens and SE v1 passphrases are excluded from this report.`
+          : `Report classified as '${verifyEvidenceLevel}' (${passed}/${checks.length} checks observed). Does NOT constitute validated two-device physical hardware sign-off.`,
+      },
+      summary: {
+        totalChecks: checks.length,
+        passed,
+        failed,
+        pendingHardware,
+        skipped: 0,
+        overallStatus: failed > 0 ? 'failed' : pendingHardware === 0 ? 'passed' : 'incomplete',
+      },
+      checks,
+      twoDeviceSession: {
+        sessionRole: 'device-2-semantlink-receiver',
+        strataEndpointOrigin: sanitizeEndpointOrigin(strataUrlInput),
+        cid: (activeCid || cidInput).trim().toLowerCase(),
+        streamId: streamIdInput,
+        testerLabel: redactSensitiveText(verifyTesterLabel.trim() || 'Unspecified Tester'),
+        deviceDescription: redactSensitiveText(verifyDeviceDesc.trim() || 'Unspecified Device'),
+        networkRadiosUsed: redactSensitiveText(verifyRadios.trim() || 'Unspecified'),
+        declaredEvidenceLevel: verifyEvidenceLevel,
+        telemetryObserved: {
+          operationalMode: directTelemetry?.operationalMode ?? null,
+          recommendedQuantizationBits: directTelemetry?.recommendedQuantizationBits ?? null,
+          activePathCount: directTelemetry?.activePathCount ?? null,
+          lossPct: directTelemetry?.estimatedLossPct ?? null,
+          avgRttMs: directTelemetry?.avgRttMs ?? null,
+        },
+        receiverMetrics: {
+          framesReceived: stats?.framesReceived ?? framesReceived,
+          framesDecrypted: stats?.framesDecrypted ?? 0,
+          visualKeyframesDecoded: stats?.visualKeyframesDecoded ?? 0,
+          visualDeltasDecoded: stats?.visualDeltasDecoded ?? 0,
+          audioFramesDecoded: stats?.audioFramesDecoded ?? 0,
+          pliRequestsSent: stats?.pliRequestsSent ?? 0,
+          cursorFramesRecovered: stats?.cursorFramesRecovered ?? 0,
+          duplicatesRejected: stats?.duplicatesRejected ?? 0,
+          malformedRejected: stats?.malformedRejected ?? 0,
+          decryptFailures: stats?.decryptFailures ?? 0,
+          reconnectCount: reconnectAttempt,
+        },
+        checklist: {
+          directWsAuthenticated: wsAuthed,
+          localSeV1Decrypted: seDecrypted,
+          slKeyframeReconstructed: slDecoded,
+          sdDeltaSequenced: sdDecoded,
+          saAudioDecoded: saDecoded,
+          liveTelemetryReceived: telemetrySeen,
+          pliRecoveryVerified: pliSent,
+          cursorSyncVerified: cursorVerified,
+          device1DisconnectSurvived: d1Survived,
+        },
+        notes: redactSensitiveText(verifyNotes.trim()),
+      },
+      pendingPhysicalHardwareTests: PENDING_PHYSICAL_HARDWARE_TESTS,
+    };
+  }, [
+    directStats,
+    directTelemetry,
+    connState,
+    streamIdInput,
+    verifyCursorSyncedOnce,
+    verifyDevice1DisconnectOk,
+    verifyEvidenceLevel,
+    verifyDeviceDesc,
+    verifyTesterLabel,
+    verifyRadios,
+    verifyNotes,
+    isNativeApp,
+    strataUrlInput,
+    activeCid,
+    cidInput,
+    framesReceived,
+    reconnectAttempt,
+  ]);
+
+  const handleDownloadVerificationJson = useCallback(() => {
+    const report = buildTwoDeviceReport();
+    const blob = new Blob([`${JSON.stringify(report, null, 2)}\n`], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    a.href = url;
+    a.download = `semantlink-two-device-${report.evidenceClassification.highestVerifiedLevel}-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setStatusNotice(
+      `Exported secret-free Two-Device Verification JSON report (${report.evidenceClassification.highestVerifiedLevel}).`
+    );
+  }, [buildTwoDeviceReport]);
+
+  const handleCopyVerificationMarkdown = useCallback(async () => {
+    const report = buildTwoDeviceReport();
+    const md = renderVerificationMarkdown(report);
+    try {
+      await navigator.clipboard.writeText(md);
+      setCopiedVerifyMd(true);
+      setTimeout(() => setCopiedVerifyMd(false), 1800);
+      setStatusNotice('Copied Two-Device Verification Markdown summary to clipboard (tokens & passphrases excluded).');
+    } catch {
+      setErrorMsg('Clipboard unavailable. Use Export JSON Report to download the verification artifact.');
+    }
+  }, [buildTwoDeviceReport]);
 
   const handleLocalCryptoSelfTest = useCallback(async () => {
     setLocalCryptoCheckBusy(true);
@@ -738,6 +994,18 @@ export function LiveReceiverPanel({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => setVerifyModeOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded transition-colors ${
+                  verifyModeOpen
+                    ? 'text-sky-950 bg-sky-100 border-sky-300'
+                    : 'text-slate-700 bg-slate-50 hover:bg-slate-100 border-slate-200'
+                }`}
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                Two-Device Verify Mode
+              </button>
+              <button
+                type="button"
                 onClick={handleLocalCryptoSelfTest}
                 disabled={localCryptoCheckBusy}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors disabled:opacity-50"
@@ -927,6 +1195,148 @@ export function LiveReceiverPanel({
                   >
                     {directStats.decryptFailures} GCM fail
                   </div>
+                </div>
+              </div>
+            )}
+
+            {verifyModeOpen && (
+              <div className="mt-3 p-4 bg-slate-50 border border-slate-200 rounded space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Two-Device Verification Mode (Strata Device 1 → Transport → SemantLink Device 2)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Generates machine-readable JSON (schema v1.0.0) and Markdown evidence with Bearer tokens &amp; passphrases automatically excluded.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDownloadVerificationJson}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export JSON Report
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyVerificationMarkdown()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded transition-colors"
+                    >
+                      {copiedVerifyMd ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-teal-700" />
+                          Markdown Copied
+                        </>
+                      ) : (
+                        <>
+                          <FileText className="w-3.5 h-3.5" />
+                          Copy Markdown
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Evidence Classification
+                    </label>
+                    <select
+                      value={verifyEvidenceLevel}
+                      onChange={(e) => setVerifyEvidenceLevel(e.target.value as EvidenceLevel)}
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-sky-700"
+                    >
+                      <option value="simulated">simulated (Loopback / Local)</option>
+                      <option value="emulator">emulator (Android AVD)</option>
+                      <option value="physical-device">physical-device (Real Hardware)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Tester Name / Handle
+                    </label>
+                    <input
+                      type="text"
+                      value={verifyTesterLabel}
+                      onChange={(e) => setVerifyTesterLabel(e.target.value)}
+                      placeholder="e.g. @volunteer-tester"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-sky-700"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Device 2 Hardware Model &amp; OS
+                    </label>
+                    <input
+                      type="text"
+                      value={verifyDeviceDesc}
+                      onChange={(e) => setVerifyDeviceDesc(e.target.value)}
+                      placeholder="e.g. Pixel 8 · Android 15 (APK)"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-sky-700"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Active Network / Radios
+                    </label>
+                    <input
+                      type="text"
+                      value={verifyRadios}
+                      onChange={(e) => setVerifyRadios(e.target.value)}
+                      placeholder="e.g. Carrier 5G + Separate Wi-Fi"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-sky-700"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-[11px] font-mono">
+                  {[
+                    { label: '/ws/strata Auth', ok: connState === 'connected' || (directStats?.framesReceived ?? 0) > 0 },
+                    { label: 'SE v1 Decrypt', ok: (directStats?.framesDecrypted ?? 0) > 0 },
+                    { label: 'SL Keyframe', ok: (directStats?.visualKeyframesDecoded ?? 0) > 0 },
+                    { label: 'SD Delta', ok: (directStats?.visualDeltasDecoded ?? 0) > 0 },
+                    { label: 'SA Audio', ok: (directStats?.audioFramesDecoded ?? 0) > 0 },
+                    { label: 'Telemetry', ok: directTelemetry !== null },
+                    { label: 'PLI Sent', ok: (directStats?.pliRequestsSent ?? 0) > 0 },
+                    { label: 'Cursor Sync', ok: verifyCursorSyncedOnce || (directStats?.cursorFramesRecovered ?? 0) > 0 },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className={`px-2 py-1 rounded border flex items-center justify-between ${
+                        item.ok
+                          ? 'bg-teal-50 border-teal-200 text-teal-900'
+                          : 'bg-white border-slate-200 text-slate-500'
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      <span className="font-semibold">{item.ok ? 'PASS' : 'WAIT'}</span>
+                    </div>
+                  ))}
+                  <label className="col-span-2 px-2.5 py-1 rounded border border-slate-300 bg-white flex items-center gap-2 font-sans text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={verifyDevice1DisconnectOk}
+                      onChange={(e) => setVerifyDevice1DisconnectOk(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-700"
+                    />
+                    <span>Device 1 disconnected while Device 2 stayed live</span>
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Field Observation Notes (no tokens or passphrases)
+                  </label>
+                  <input
+                    type="text"
+                    value={verifyNotes}
+                    onChange={(e) => setVerifyNotes(e.target.value)}
+                    placeholder="Optional notes on Wi-Fi/5G toggle recovery, handoff timing, or audio clarity"
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-sky-700"
+                  />
                 </div>
               </div>
             )}

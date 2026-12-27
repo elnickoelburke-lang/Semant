@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "verify:ci": "tsx scripts/run-verification-suite.ts",
     "android:prepare": "npm run build && ([ -d android ] || npx cap add android) && node scripts/configure-android.mjs && npx cap sync android"
   },
   "dependencies": {
