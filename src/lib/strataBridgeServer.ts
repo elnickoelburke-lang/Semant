@@ -15,9 +15,10 @@ import {
   buildStrataLinkHint,
   isValidSemanticStreamId,
   mapStrataBrainModeToSemantLink,
+  normalizeStrataPliMessage,
+  normalizeStrataTelemetryMessage,
 } from '../../semantlink-v2/strata-integration/StrataSemanticAdapter.ts';
 import type {
-  PliReason,
   StrataTelemetryMessage,
 } from '../../semantlink-v2/strata-integration/StrataSemanticAdapter.ts';
 import {
@@ -396,23 +397,15 @@ export class StrataBridgeController {
           signal: AbortSignal.timeout(4000),
         });
         if (!res.ok) return;
-        const data = (await res.json()) as {
-          recommendedQuantizationBits?: number;
-          operationalMode?: string;
-          activePathCount?: number;
-          estimatedLossPct?: number;
-          avgRttMs?: number;
-        };
-        if (
-          typeof data.recommendedQuantizationBits === 'number' ||
-          typeof data.operationalMode === 'string'
-        ) {
+        const data = (await res.json()) as Record<string, unknown>;
+        const parsed = normalizeStrataTelemetryMessage(data);
+        if (parsed) {
           this.applyIncomingTelemetry({
-            operationalMode: (data.operationalMode as StrataBrainMode | undefined) ?? this.computeBrainMode(),
-            recommendedQuantizationBits: data.recommendedQuantizationBits ?? 16,
-            activePathCount: data.activePathCount ?? this.getActivePaths().length,
-            estimatedLossPct: data.estimatedLossPct,
-            avgRttMs: data.avgRttMs,
+            operationalMode: parsed.operationalMode,
+            recommendedQuantizationBits: parsed.recommendedQuantizationBits,
+            activePathCount: parsed.activePathCount ?? this.getActivePaths().length,
+            estimatedLossPct: parsed.estimatedLossPct,
+            avgRttMs: parsed.avgRttMs,
           });
         }
       } catch {
@@ -447,35 +440,25 @@ export class StrataBridgeController {
         ws.addEventListener('message', (evt) => {
           if (typeof evt.data !== 'string') return;
           try {
-            const msg = JSON.parse(evt.data) as {
-              kind?: string;
-              streamId?: number;
-              missingBaseSeq?: number;
-              lastGoodSeq?: number;
-              reason?: PliReason;
-              operationalMode?: string;
-              recommendedQuantizationBits?: number;
-              activePathCount?: number;
-              estimatedLossPct?: number;
-              avgRttMs?: number;
-            };
-            if (msg.kind === 'telemetry') {
+            const msg = JSON.parse(evt.data) as Record<string, unknown>;
+            const telemetry = normalizeStrataTelemetryMessage(msg);
+            if (telemetry) {
               this.applyIncomingTelemetry({
-                operationalMode: msg.operationalMode as StrataBrainMode | undefined,
-                recommendedQuantizationBits: msg.recommendedQuantizationBits,
-                activePathCount: msg.activePathCount,
-                estimatedLossPct: msg.estimatedLossPct,
-                avgRttMs: msg.avgRttMs,
+                operationalMode: telemetry.operationalMode,
+                recommendedQuantizationBits: telemetry.recommendedQuantizationBits,
+                activePathCount: telemetry.activePathCount ?? this.getActivePaths().length,
+                estimatedLossPct: telemetry.estimatedLossPct,
+                avgRttMs: telemetry.avgRttMs,
               });
-            } else if (msg.kind === 'pli' && typeof msg.streamId === 'number') {
+              return;
+            }
+            const pli = normalizeStrataPliMessage(msg);
+            if (pli) {
               void this.triggerPliKeyframeRefresh({
-                streamId: msg.streamId,
-                missingBaseSeq: Number(msg.missingBaseSeq) || 0,
-                lastGoodSeq: Number(msg.lastGoodSeq) || 0,
-                reason:
-                  msg.reason === 'decode-error' || msg.reason === 'late-join'
-                    ? msg.reason
-                    : 'missing-keyframe',
+                streamId: pli.streamId,
+                missingBaseSeq: pli.missingBaseSeq,
+                lastGoodSeq: pli.lastGoodSeq,
+                reason: pli.reason,
               });
             }
           } catch {
@@ -530,12 +513,14 @@ export class StrataBridgeController {
       try {
         this.remoteControlWs.send(
           JSON.stringify({
+            type: 'pli',
             kind: 'pli',
             contractVersion: INTEGRATION_CONTRACT_VERSION,
             streamId: req.streamId,
             missingBaseSeq: req.missingBaseSeq,
             lastGoodSeq: req.lastGoodSeq,
             reason: req.reason,
+            requestedAtMs: now,
           })
         );
       } catch {

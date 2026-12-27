@@ -148,6 +148,8 @@ Defined in `src/lib/wireCrypto.ts`:
 
 ---
 
-## 7. Backwards Compatibility
+## 7. Backwards Compatibility & Wire Aliasing (Phase 3A ↔ 3B Cross-Check)
 - `streamId === 1` UTF-8 datagrams, `file`/`audio` transfers (`streamId >= 10`), `TWO_WAY_TUN_STREAM_ID = 8800`, UDP :3001 HMAC auth, `LiveTunnelView.tsx`, FIDO2/device keys, and Stripe billing remain untouched.
 - SemantLink `StrataBridgeController` probes `kind: 'semantic-stream'` on remote connect and automatically falls back to `kind: 'file'` if connected to an unpatched Strata concentrator.
+- **WS Envelope Dual-Compatibility:** SemantLink normalizes both `type` (Strata Phase 3A: `mode`, `activePaths`, `rttMs`, `chunkIdx`, `fecRecovered`, `receivedAtMs`, `requestedAtMs`) and `kind` (`operationalMode`, `activePathCount`, `avgRttMs`, `seq`, `recoveredByFec`, `receivedAt`) on `/ws/strata` and emits both `type: 'pli'` and `kind: 'pli'` on outbound PLI control messages.
+

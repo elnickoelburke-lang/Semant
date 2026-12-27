@@ -29,6 +29,9 @@ import {
   SEMANTIC_STREAM_DEFAULT_ID,
   buildStrataLinkHint,
   isValidSemanticStreamId,
+  normalizeStrataPliMessage,
+  normalizeStrataSemanticFrameMessage,
+  normalizeStrataTelemetryMessage,
 } from '../strata-integration/StrataSemanticAdapter.ts';
 import type { GoldenFixturesBundle } from '../strata-integration/golden-fixtures.ts';
 import { decryptWirePayload } from '../../src/lib/wireCrypto.ts';
@@ -527,6 +530,89 @@ function testGoldenFixturesAndAdaptiveReencode() {
   assert.equal(dec16.magic === 'SL' && dec16.frame.quantizationBits, 16);
 }
 
+function testPhase3aWireEnvelopeInteroperability() {
+  // 1. Strata Phase 3A `type` telemetry format + mode aliases
+  const strata3aTel = normalizeStrataTelemetryMessage({
+    type: 'telemetry',
+    contractVersion: '1.1.0',
+    mode: 'satcom-handoff',
+    estimatedLossPct: 4.5,
+    rttMs: 210,
+    throughputKbps: 380,
+    activePaths: 2,
+    recommendedQuantizationBits: 12,
+    timestampMs: 1766000001000,
+  });
+  assert.ok(strata3aTel);
+  assert.equal(strata3aTel.operationalMode, 'congested');
+  assert.equal(strata3aTel.activePathCount, 2);
+  assert.equal(strata3aTel.avgRttMs, 210);
+  assert.equal(strata3aTel.recommendedQuantizationBits, 12);
+
+  const dualActiveTel = normalizeStrataTelemetryMessage({
+    type: 'telemetry',
+    mode: 'dual-active',
+    activePaths: 3,
+    recommendedQuantizationBits: 16,
+  });
+  assert.equal(dualActiveTel?.operationalMode, 'normal');
+
+  const emergencyTel = normalizeStrataTelemetryMessage({
+    type: 'telemetry',
+    mode: 'emergency',
+    activePaths: 0,
+    recommendedQuantizationBits: 8,
+  });
+  assert.equal(emergencyTel?.operationalMode, 'survival');
+
+  // 2. Contract v1.1 `kind` telemetry format
+  const contractTel = normalizeStrataTelemetryMessage({
+    kind: 'telemetry',
+    contractVersion: '1.1.0',
+    operationalMode: 'nominal',
+    activePathCount: 3,
+    avgRttMs: 24,
+    recommendedQuantizationBits: 16,
+  });
+  assert.ok(contractTel);
+  assert.equal(contractTel.operationalMode, 'normal');
+  assert.equal(contractTel.activePathCount, 3);
+  assert.equal(contractTel.avgRttMs, 24);
+
+  // 3. Strata Phase 3A `type: 'semantic-frame'` format
+  const strata3aFrame = normalizeStrataSemanticFrameMessage({
+    type: 'semantic-frame',
+    contractVersion: '1.1.0',
+    streamId: 2,
+    chunkIdx: 77,
+    totalBytes: 143,
+    magic: 'SE',
+    payloadBase64: 'U0UBAQ==',
+    fecRecovered: true,
+    pathSlot: 1,
+    receivedAtMs: 1766000002000,
+  });
+  assert.ok(strata3aFrame);
+  assert.equal(strata3aFrame.streamId, 2);
+  assert.equal(strata3aFrame.seq, 77);
+  assert.equal(strata3aFrame.magic, 'SE');
+  assert.equal(strata3aFrame.recoveredByFec, true);
+  assert.equal(strata3aFrame.receivedAtMs, 1766000002000);
+
+  // 4. Strata Phase 3A `type: 'pli'` format
+  const strata3aPli = normalizeStrataPliMessage({
+    type: 'pli',
+    contractVersion: '1.1.0',
+    streamId: 2,
+    reason: 'missing-keyframe',
+    requestedAtMs: 1766000003000,
+  });
+  assert.ok(strata3aPli);
+  assert.equal(strata3aPli.streamId, 2);
+  assert.equal(strata3aPli.reason, 'missing-keyframe');
+  assert.equal(strata3aPli.requestedAtMs, 1766000003000);
+}
+
 async function runAllE2eSuites() {
   testMirrorDupRecoveryZeroLossLatency();
   testXorFecOutOfOrderRecoveryOnDeltaBurst();
@@ -534,7 +620,8 @@ async function runAllE2eSuites() {
   testPinnedKeyframeSurvives300DeltasAndReconnection();
   await testKeyframeLossPliRecoveryAndSecurity();
   testGoldenFixturesAndAdaptiveReencode();
-  console.log('ALL STRATA <-> SEMANTLINK-V2 E2E INTEGRATION TESTS PASSED (6 suites)');
+  testPhase3aWireEnvelopeInteroperability();
+  console.log('ALL STRATA <-> SEMANTLINK-V2 E2E INTEGRATION TESTS PASSED (7 suites)');
 }
 
 runAllE2eSuites().catch((err) => {

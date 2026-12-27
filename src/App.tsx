@@ -799,6 +799,7 @@ export default function App() {
         {activeTab === 'receiver' && (
           <LiveReceiverPanel
             defaultCid={initialDeepLink.cid || strataStatus?.cid || ''}
+            defaultStrataUrl={strataStatus?.strataUrl || ''}
             connectedReceivers={strataStatus?.connectedReceivers ?? 0}
             encryptionEnabled={Boolean(strataStatus?.encryptionEnabled)}
             autoConnectOnMount={initialDeepLink.openReceiver}

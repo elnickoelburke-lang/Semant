@@ -3,10 +3,13 @@ import {
   AlertCircle,
   Check,
   Copy,
+  KeyRound,
   Lock,
   QrCode,
   Radio,
+  RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Unlink,
   Volume2,
   VolumeX,
@@ -19,9 +22,28 @@ import type {
 import { formatBytes } from '../lib/rfPhysics';
 import { speakDecodedOfflineSpeech } from '../lib/offlineEdgeEngine';
 import { apiUrl } from '../lib/apiBase';
+import { StrataDirectReceiver } from '../lib/strataDirectReceiver';
+import type { DirectReceiverStats } from '../lib/strataDirectReceiver';
+import {
+  SEMANTIC_STREAM_DEFAULT_ID,
+  SEMANTIC_STREAM_MAX_ID,
+  SEMANTIC_STREAM_MIN_ID,
+} from '../../semantlink-v2/strata-integration/StrataSemanticAdapter';
+import type { NormalizedStrataTelemetry } from '../../semantlink-v2/strata-integration/StrataSemanticAdapter';
+import {
+  decodeSemanticFrame,
+  encodeVisualFrame,
+  renderSceneSvg,
+} from '../../semantlink-v2/packages/semantlink-core/index';
+import type { SceneState } from '../../semantlink-v2/packages/semantlink-core/index';
+import {
+  decryptSeV1PayloadBrowser,
+  encryptSeV1PayloadBrowser,
+} from '../lib/browserWireCrypto';
 
 interface LiveReceiverPanelProps {
   defaultCid: string;
+  defaultStrataUrl?: string;
   connectedReceivers: number;
   encryptionEnabled: boolean;
   autoConnectOnMount?: boolean;
@@ -32,9 +54,16 @@ interface LiveReceiverPanelProps {
 }
 
 type ReceiverConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+type ReceiverTransportMode = 'direct-strata' | 'semantlink-relay';
+
+const RESERVED_STREAM_IDS = Array.from(
+  { length: SEMANTIC_STREAM_MAX_ID - SEMANTIC_STREAM_MIN_ID + 1 },
+  (_, idx) => SEMANTIC_STREAM_MIN_ID + idx
+);
 
 export function LiveReceiverPanel({
   defaultCid,
+  defaultStrataUrl = '',
   connectedReceivers,
   encryptionEnabled,
   autoConnectOnMount = false,
@@ -43,12 +72,20 @@ export function LiveReceiverPanel({
   onShowPairingQr,
   isNativeApp = false,
 }: LiveReceiverPanelProps) {
+  const [transportMode, setTransportMode] = useState<ReceiverTransportMode>(
+    autoConnectOnMount ? 'semantlink-relay' : 'direct-strata'
+  );
+  const [strataUrlInput, setStrataUrlInput] = useState<string>(defaultStrataUrl);
+  const [strataTokenInput, setStrataTokenInput] = useState<string>('');
+  const [streamIdInput, setStreamIdInput] = useState<number>(SEMANTIC_STREAM_DEFAULT_ID);
+
   const [cidInput, setCidInput] = useState<string>(defaultCid);
   const [relayInput, setRelayInput] = useState<string>(relayBaseUrl);
   const [passphraseInput, setPassphraseInput] = useState<string>('');
   const [connState, setConnState] = useState<ReceiverConnectionState>('disconnected');
   const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
 
   const [activeCid, setActiveCid] = useState<string | null>(null);
@@ -59,10 +96,16 @@ export function LiveReceiverPanel({
   const [framesReceived, setFramesReceived] = useState<number>(0);
   const [liveKbps, setLiveKbps] = useState<number>(0);
 
+  const [directStats, setDirectStats] = useState<DirectReceiverStats | null>(null);
+  const [directTelemetry, setDirectTelemetry] = useState<NormalizedStrataTelemetry | null>(null);
+  const [syncingCursor, setSyncingCursor] = useState<boolean>(false);
+  const [localCryptoCheckBusy, setLocalCryptoCheckBusy] = useState<boolean>(false);
+
   const [showSafetyLayer, setShowSafetyLayer] = useState<boolean>(true);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(true);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const directReceiverRef = useRef<StrataDirectReceiver | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const autoSpeakRef = useRef<boolean>(autoSpeak);
   const bitrateWindowRef = useRef<Array<{ ts: number; bytes: number }>>([]);
@@ -83,6 +126,12 @@ export function LiveReceiverPanel({
   }, [defaultCid, cidInput]);
 
   useEffect(() => {
+    if (!strataUrlInput && defaultStrataUrl) {
+      setStrataUrlInput(defaultStrataUrl);
+    }
+  }, [defaultStrataUrl, strataUrlInput]);
+
+  useEffect(() => {
     if (connState !== 'connected') {
       setLiveReceiverCount(connectedReceivers);
     }
@@ -92,6 +141,36 @@ export function LiveReceiverPanel({
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const recordIncomingBroadcast = useCallback((ev: StrataLiveBroadcastEvent) => {
+    if (seenEventIdsRef.current.has(ev.eventId)) return;
+    seenEventIdsRef.current.add(ev.eventId);
+    if (seenEventIdsRef.current.size > 400) {
+      const first = seenEventIdsRef.current.values().next().value;
+      if (first) seenEventIdsRef.current.delete(first);
+    }
+
+    const now = Date.now();
+    bitrateWindowRef.current = [
+      ...bitrateWindowRef.current.filter((item) => now - item.ts <= 5000),
+      { ts: now, bytes: ev.entry.strataTotalWireBytes },
+    ];
+    const totalBytes = bitrateWindowRef.current.reduce((sum, item) => sum + item.bytes, 0);
+    const oldest = bitrateWindowRef.current[0]?.ts ?? now;
+    const windowSec = Math.max(1, (now - oldest) / 1000 + 0.5);
+    setLiveKbps(Number(((totalBytes * 8) / windowSec / 1000).toFixed(2)));
+    setFramesReceived((n) => n + 1);
+    setRecentEvents((prev) => [ev, ...prev].slice(0, 20));
+
+    if (ev.magic === 'SL' || ev.magic === 'SD') {
+      setLatestVisual(ev);
+    } else if (ev.magic === 'SA' && ev.decodedAudio) {
+      setAudioFeed((prev) => [ev, ...prev].slice(0, 25));
+      if (autoSpeakRef.current) {
+        speakDecodedOfflineSpeech(ev.decodedAudio.meaningText, ev.decodedAudio.speakingRateWpm);
+      }
     }
   }, []);
 
@@ -108,9 +187,14 @@ export function LiveReceiverPanel({
         eventSourceRef.current.close();
         eventSourceRef.current = null;
       }
+      if (directReceiverRef.current) {
+        directReceiverRef.current.disconnect();
+        directReceiverRef.current = null;
+      }
       setConnState('disconnected');
       if (isManual) {
         setActiveCid(null);
+        setStatusNotice(null);
       }
     },
     [clearReconnectTimer]
@@ -124,13 +208,222 @@ export function LiveReceiverPanel({
         eventSourceRef.current.close();
         eventSourceRef.current = null;
       }
+      if (directReceiverRef.current) {
+        directReceiverRef.current.disconnect();
+        directReceiverRef.current = null;
+      }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
   }, [clearReconnectTimer]);
 
-  const connectReceiver = useCallback(
+  const connectDirectStrata = useCallback(() => {
+    setErrorMsg(null);
+    setStatusNotice(null);
+    disconnectReceiver(false);
+
+    try {
+      const receiver = new StrataDirectReceiver(
+        {
+          strataUrl: strataUrlInput,
+          cid: cidInput,
+          token: strataTokenInput,
+          streamId: streamIdInput,
+          passphrase: passphraseInput,
+          autoReconnect: true,
+        },
+        {
+          onStateChange: (nextState, info) => {
+            if (nextState === 'authenticating' || nextState === 'connecting') {
+              setConnState('connecting');
+            } else if (nextState === 'connected') {
+              setConnState('connected');
+              setActiveCid(cidInput.trim().toLowerCase());
+              setReconnectAttempt(0);
+              setErrorMsg(null);
+              setStatusNotice(
+                `Authenticated directly to Strata /ws/strata (stream #${streamIdInput}) — independent of Device 1.`
+              );
+            } else if (nextState === 'reconnecting') {
+              setConnState('reconnecting');
+              setReconnectAttempt(info?.attempt ?? 1);
+              if (info?.detail) setErrorMsg(info.detail);
+            } else {
+              setConnState('disconnected');
+            }
+            setDirectStats(receiver.getStats());
+          },
+          onDecodedFrame: (ev) => {
+            setErrorMsg(null);
+            setDirectStats(ev.stats);
+            recordIncomingBroadcast(ev.broadcast);
+          },
+          onTelemetry: (telemetry, stats) => {
+            setDirectTelemetry(telemetry);
+            setDirectStats(stats);
+          },
+          onPliSent: (pli) => {
+            setDirectStats(receiver.getStats());
+            setStatusNotice(
+              `Sent authenticated PLI on stream #${pli.streamId} (${pli.reason}; missing base seq=${pli.missingBaseSeq}).`
+            );
+          },
+          onWarningOrError: (err) => {
+            setDirectStats(receiver.getStats());
+            setErrorMsg(err.message);
+          },
+        }
+      );
+
+      directReceiverRef.current = receiver;
+      setDirectStats(receiver.getStats());
+      receiver.connect();
+    } catch (err) {
+      setConnState('disconnected');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start direct Strata receiver.');
+    }
+  }, [
+    strataUrlInput,
+    cidInput,
+    strataTokenInput,
+    streamIdInput,
+    passphraseInput,
+    disconnectReceiver,
+    recordIncomingBroadcast,
+  ]);
+
+  const handleManualPli = useCallback(() => {
+    const rec = directReceiverRef.current;
+    if (!rec) return;
+    const res = rec.requestPli('missing-keyframe');
+    setDirectStats(rec.getStats());
+    if (!res.sent && res.reason) {
+      setErrorMsg(res.reason);
+    }
+  }, []);
+
+  const handleSyncCursor = useCallback(async () => {
+    const rec = directReceiverRef.current;
+    if (!rec) return;
+    setSyncingCursor(true);
+    setErrorMsg(null);
+    try {
+      const res = await rec.syncMissedFrames();
+      setDirectStats(rec.getStats());
+      if (res.ok) {
+        setStatusNotice(
+          `Cursor sync complete (HTTP ${res.status}): ${res.fetchedCount} frame${
+            res.fetchedCount === 1 ? '' : 's'
+          } inspected from Strata.`
+        );
+      } else if (res.error) {
+        setErrorMsg(res.error);
+      }
+    } finally {
+      setSyncingCursor(false);
+    }
+  }, []);
+
+  const handleLocalCryptoSelfTest = useCallback(async () => {
+    setLocalCryptoCheckBusy(true);
+    setErrorMsg(null);
+    try {
+      const testCid = (cidInput.trim().toLowerCase() || 'a1b2c3d4e5f60718').replace(/[^0-9a-f]/g, '') || 'a1b2c3d4e5f60718';
+      const testPass = passphraseInput.trim().length >= 4 ? passphraseInput.trim() : 'device2-local-check';
+      const scene: SceneState = {
+        streamSeq: 401,
+        quantizationBits: 12,
+        camera: { pitchDeg: -24, fovDeg: 66, horizonY: 0.28 },
+        palette: {
+          skyTop: '#0f172a',
+          skyBottom: '#334155',
+          groundPrimary: '#1e293b',
+          groundSecondary: '#475569',
+          surfacePrimary: '#64748b',
+          accent: '#0284c7',
+          lightingKelvin: 5600,
+        },
+        structures: [
+          {
+            id: 1,
+            kind: 'road',
+            color: '#475569',
+            strokeWidthPx: 38,
+            points: [
+              [0.14, 0.96],
+              [0.5, 0.3],
+              [0.86, 0.96],
+            ],
+          },
+        ],
+        entities: [
+          {
+            id: 1,
+            label: 'Device 2 Local Verify',
+            category: 'vehicle',
+            priority: 'critical',
+            bbox: [0.38, 0.54, 0.16, 0.11],
+            headingDeg: 22,
+            velocity: [0.06, -0.05],
+            primaryColor: '#0ea5e9',
+            secondaryColor: '#f8fafc',
+            confidence: 0.98,
+          },
+        ],
+      };
+
+      const encoded = encodeVisualFrame(scene, { envelope: 'raw' });
+      const encrypted = await encryptSeV1PayloadBrowser(encoded.payloadBytes, testPass, testCid);
+      const decrypted = await decryptSeV1PayloadBrowser(encrypted, testPass, testCid);
+      const decoded = decodeSemanticFrame(decrypted, 'raw');
+      if (decoded.magic !== 'SL') {
+        throw new Error('Local SE v1 round-trip decoded unexpected frame type.');
+      }
+      const svg = renderSceneSvg(decoded.frame, { showLabels: false, showMotionVectors: true });
+
+      const nowIso = new Date().toISOString();
+      const ev: StrataLiveBroadcastEvent = {
+        eventId: `LOCAL-SE-${Date.now()}`,
+        cid: testCid,
+        timestampIso: nowIso,
+        magic: 'SL',
+        streamSeq: decoded.frame.streamSeq,
+        reconstructedSvg: svg,
+        entry: {
+          id: `LOCAL-SE-${Date.now()}`,
+          timestampIso: nowIso,
+          magic: 'SL',
+          streamId: streamIdInput,
+          streamSeq: decoded.frame.streamSeq,
+          policy: 'mirror',
+          semanticPayloadBytes: decrypted.byteLength,
+          strataTotalWireBytes: encrypted.byteLength + 36,
+          framesEmitted: 1,
+          pathsUsed: [0],
+          droppedPathSimulated: null,
+          deduped: false,
+          fecRecovered: false,
+          crc32Verified: true,
+          encrypted: true,
+          remoteSha256Verified: null,
+          roundTripMs: 0,
+          decodeMs: decoded.decodeMs,
+          summary: `Local browser SE v1 verify (${decrypted.byteLength}B SL -> ${encrypted.byteLength}B SE v1 -> SVG OK)`,
+        },
+      };
+      recordIncomingBroadcast(ev);
+      setStatusNotice(
+        `Local browser crypto check passed: ${decrypted.byteLength}B SL encrypted into ${encrypted.byteLength}B SE v1, decrypted via WebCrypto + scrypt, and reconstructed locally.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Local SE v1 verification failed.');
+    } finally {
+      setLocalCryptoCheckBusy(false);
+    }
+  }, [cidInput, passphraseInput, streamIdInput, recordIncomingBroadcast]);
+
+  const connectRelayReceiver = useCallback(
     async (targetCid?: string, targetPassphrase?: string, isAutoRetry = false) => {
       const resolvedCid = (targetCid ?? cidInput).trim();
       const resolvedPassphrase = targetPassphrase ?? passphraseInput;
@@ -153,12 +446,17 @@ export function LiveReceiverPanel({
 
       if (!isAutoRetry) {
         setErrorMsg(null);
+        setStatusNotice(null);
         reconnectAttemptRef.current = 0;
         setReconnectAttempt(0);
       }
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
+      }
+      if (directReceiverRef.current) {
+        directReceiverRef.current.disconnect();
+        directReceiverRef.current = null;
       }
       setConnState(isAutoRetry ? 'reconnecting' : 'connecting');
 
@@ -176,12 +474,11 @@ export function LiveReceiverPanel({
         reconnectTimerRef.current = window.setTimeout(() => {
           if (manualDisconnectRef.current) return;
           const args = lastConnectArgsRef.current;
-          void connectReceiver(args?.cid ?? '', args?.passphrase ?? '', true);
+          void connectRelayReceiver(args?.cid ?? '', args?.passphrase ?? '', true);
         }, delayMs);
       };
 
       try {
-        // Authenticate via POST so passphrase is never leaked into EventSource URL query params
         const authRes = await fetch(apiUrl('/api/strata-bridge/receiver-auth', effectiveRelay), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -194,7 +491,6 @@ export function LiveReceiverPanel({
         const authData = await authRes.json().catch(() => ({}));
         if (!authRes.ok || !authData.ticket) {
           const msg = authData.error || `Receiver authentication failed (${authRes.status})`;
-          // Stop auto-retry on explicit wrong passphrase (401); retry on network/5xx/restart
           if (authRes.status === 401 && /passphrase/i.test(msg)) {
             setConnState('disconnected');
             setErrorMsg(msg);
@@ -224,7 +520,6 @@ export function LiveReceiverPanel({
             setLiveReceiverCount(payload.connectedReceivers);
             setErrorMsg(null);
 
-            // Seed deduplication set with historical events so reconnects never double-speak
             if (payload.latestVisualEvent) {
               seenEventIdsRef.current.add(payload.latestVisualEvent.eventId);
               setLatestVisual(payload.latestVisualEvent);
@@ -243,36 +538,7 @@ export function LiveReceiverPanel({
         es.addEventListener('frame', (rawEvent) => {
           try {
             const ev = JSON.parse((rawEvent as MessageEvent).data) as StrataLiveBroadcastEvent;
-            if (seenEventIdsRef.current.has(ev.eventId)) return;
-            seenEventIdsRef.current.add(ev.eventId);
-            if (seenEventIdsRef.current.size > 400) {
-              const first = seenEventIdsRef.current.values().next().value;
-              if (first) seenEventIdsRef.current.delete(first);
-            }
-
-            const now = Date.now();
-            bitrateWindowRef.current = [
-              ...bitrateWindowRef.current.filter((item) => now - item.ts <= 5000),
-              { ts: now, bytes: ev.entry.strataTotalWireBytes },
-            ];
-            const totalBytes = bitrateWindowRef.current.reduce((sum, item) => sum + item.bytes, 0);
-            const oldest = bitrateWindowRef.current[0]?.ts ?? now;
-            const windowSec = Math.max(1, (now - oldest) / 1000 + 0.5);
-            setLiveKbps(Number(((totalBytes * 8) / windowSec / 1000).toFixed(2)));
-            setFramesReceived((n) => n + 1);
-            setRecentEvents((prev) => [ev, ...prev].slice(0, 20));
-
-            if (ev.magic === 'SL' || ev.magic === 'SD') {
-              setLatestVisual(ev);
-            } else if (ev.magic === 'SA' && ev.decodedAudio) {
-              setAudioFeed((prev) => [ev, ...prev].slice(0, 25));
-              if (autoSpeakRef.current) {
-                speakDecodedOfflineSpeech(
-                  ev.decodedAudio.meaningText,
-                  ev.decodedAudio.speakingRateWpm
-                );
-              }
-            }
+            recordIncomingBroadcast(ev);
           } catch {
             // Ignore malformed frame payload
           }
@@ -300,30 +566,46 @@ export function LiveReceiverPanel({
       autoConnectOnMount,
       onChangeRelayBaseUrl,
       clearReconnectTimer,
+      recordIncomingBroadcast,
     ]
   );
 
   // Immediately retry when device network comes back online after a cellular/Wi-Fi handoff
   useEffect(() => {
     const handleOnline = () => {
+      if (transportMode === 'direct-strata') {
+        if (directReceiverRef.current && connState === 'reconnecting') {
+          directReceiverRef.current.connect();
+        }
+        return;
+      }
       if (manualDisconnectRef.current || !lastConnectArgsRef.current) return;
       if (connState === 'reconnecting') {
         clearReconnectTimer();
         const args = lastConnectArgsRef.current;
-        void connectReceiver(args.cid, args.passphrase, true);
+        void connectRelayReceiver(args.cid, args.passphrase, true);
       }
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [connState, clearReconnectTimer, connectReceiver]);
+  }, [transportMode, connState, clearReconnectTimer, connectRelayReceiver]);
 
   // Auto-connect if opened via shared deep link / QR scan (?view=receiver&cid=...)
   useEffect(() => {
     if (autoConnectOnMount && !autoConnectAttemptedRef.current) {
       autoConnectAttemptedRef.current = true;
-      void connectReceiver(defaultCid, '', false);
+      setTransportMode('semantlink-relay');
+      void connectRelayReceiver(defaultCid, '', false);
     }
-  }, [autoConnectOnMount, defaultCid, connectReceiver]);
+  }, [autoConnectOnMount, defaultCid, connectRelayReceiver]);
+
+  const handleSwitchMode = (nextMode: ReceiverTransportMode) => {
+    if (nextMode === transportMode) return;
+    disconnectReceiver(true);
+    setErrorMsg(null);
+    setStatusNotice(null);
+    setTransportMode(nextMode);
+  };
 
   const handleCopyLink = async () => {
     const cid = (activeCid || cidInput || defaultCid).trim();
@@ -365,12 +647,13 @@ export function LiveReceiverPanel({
                 }`}
               />
               <h2 className="text-base font-semibold text-slate-900">
-                Two-Device Live Receiver Console
+                Independent Device 2 Receiver Console
               </h2>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Open this console on a second phone, tablet, or browser tab to receive real-time decoded
-              SL/SD scenes, safety anomaly proofs, and auto-spoken SA voice dispatches over Strata.
+              Connect directly to Strata’s <span className="font-mono">/ws/strata</span> semantic stream for
+              zero-dependency local <span className="font-mono">SE v1</span> decryption and{' '}
+              <span className="font-mono">SL/SD/SA</span> reconstruction, or pair via SemantLink Relay SSE.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -385,11 +668,13 @@ export function LiveReceiverPanel({
             >
               <Wifi className="w-3.5 h-3.5" />
               {connState === 'connected'
-                ? `LIVE · ${liveReceiverCount} RECEIVER${liveReceiverCount === 1 ? '' : 'S'}`
+                ? transportMode === 'direct-strata'
+                  ? `DIRECT STRATA · #${streamIdInput}`
+                  : `RELAY LIVE · ${liveReceiverCount} RX`
                 : connState === 'reconnecting'
                   ? `RECONNECTING (#${reconnectAttempt})`
                   : connState === 'connecting'
-                    ? 'PAIRING...'
+                    ? 'AUTHENTICATING...'
                     : 'STANDBY'}
             </span>
             {onShowPairingQr && (
@@ -422,81 +707,315 @@ export function LiveReceiverPanel({
           </div>
         </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void connectReceiver();
-          }}
-          className="space-y-3"
-        >
-          {isNativeApp && (
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                SemantLink Relay Server URL (for two-device APK pairing)
-              </label>
-              <input
-                type="url"
-                value={relayInput}
-                onChange={(e) => setRelayInput(e.target.value)}
-                placeholder="https://your-semantlink.run.app or http://192.168.1.50:3000"
-                className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-4">
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Strata Session CID
-            </label>
-            <input
-              type="text"
-              value={cidInput}
-              onChange={(e) => setCidInput(e.target.value)}
-              placeholder={defaultCid || 'Auto-detect active CID'}
-              className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
-            />
+        {/* Transport Mode Selector */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded">
+            <button
+              type="button"
+              onClick={() => handleSwitchMode('direct-strata')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
+                transportMode === 'direct-strata'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Direct Strata /ws/strata (Device 2)
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchMode('semantlink-relay')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
+                transportMode === 'semantlink-relay'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              SemantLink Relay (SSE)
+            </button>
           </div>
 
-          <div className="md:col-span-5">
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              AES-256-GCM Shared Passphrase{' '}
-              <span className="text-slate-400 font-normal">
-                ({encryptionEnabled ? 'required if custom key set' : 'optional'})
-              </span>
-            </label>
-            <input
-              type="password"
-              value={passphraseInput}
-              onChange={(e) => setPassphraseInput(e.target.value)}
-              placeholder="Leave blank for default session key, or enter custom passphrase"
-              className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-teal-700 focus:bg-white"
-            />
-          </div>
-
-          <div className="md:col-span-3 flex items-center gap-2">
-            {connState === 'connected' || connState === 'reconnecting' ? (
+          {transportMode === 'direct-strata' && (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => disconnectReceiver(true)}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors"
+                onClick={handleLocalCryptoSelfTest}
+                disabled={localCryptoCheckBusy}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors disabled:opacity-50"
               >
-                <Unlink className="w-3.5 h-3.5" />
-                {connState === 'reconnecting' ? 'Cancel Retry' : 'Disconnect'}
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {localCryptoCheckBusy ? 'Verifying...' : 'Local SE v1 Self-Test'}
               </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={connState === 'connecting'}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 disabled:opacity-50 rounded transition-colors"
-              >
-                <Radio className="w-3.5 h-3.5" />
-                {connState === 'connecting' ? 'Connecting...' : 'Connect Live Receiver'}
-              </button>
+              {connState === 'connected' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleManualPli}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded transition-colors"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Request Keyframe (PLI)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncCursor()}
+                    disabled={syncingCursor}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingCursor ? 'animate-spin' : ''}`} />
+                    Sync Cursor
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Direct Strata /ws/strata Form */}
+        {transportMode === 'direct-strata' ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              connectDirectStrata();
+            }}
+            className="space-y-3"
+          >
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-5">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Strata Concentrator URL
+                </label>
+                <input
+                  type="url"
+                  value={strataUrlInput}
+                  onChange={(e) => setStrataUrlInput(e.target.value)}
+                  placeholder="https://your-strata-concentrator.run.app"
+                  required
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
+                />
+              </div>
+
+              <div className="md:col-span-3">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Strata Session CID
+                </label>
+                <input
+                  type="text"
+                  value={cidInput}
+                  onChange={(e) => setCidInput(e.target.value)}
+                  placeholder="16-char hex CID"
+                  required
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Stream ID (2–9)
+                </label>
+                <select
+                  value={streamIdInput}
+                  onChange={(e) => setStreamIdInput(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
+                >
+                  {RESERVED_STREAM_IDS.map((id) => (
+                    <option key={id} value={id}>
+                      Stream #{id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="md:col-span-2 flex items-center gap-2">
+                {connState === 'connected' || connState === 'reconnecting' ? (
+                  <button
+                    type="button"
+                    onClick={() => disconnectReceiver(true)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    {connState === 'reconnecting' ? 'Stop' : 'Disconnect'}
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={connState === 'connecting'}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 disabled:opacity-50 rounded transition-colors"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    {connState === 'connecting' ? 'Linking...' : 'Connect'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+              <div className="md:col-span-6">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Strata Session Bearer Token{' '}
+                  <span className="text-slate-400 font-normal">(held in memory only)</span>
+                </label>
+                <input
+                  type="password"
+                  value={strataTokenInput}
+                  onChange={(e) => setStrataTokenInput(e.target.value)}
+                  placeholder="Paste Strata session Bearer token"
+                  required
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
+                />
+              </div>
+
+              <div className="md:col-span-6">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  SE v1 AES-256-GCM Shared Passphrase{' '}
+                  <span className="text-slate-400 font-normal">(decrypted locally in browser)</span>
+                </label>
+                <input
+                  type="password"
+                  value={passphraseInput}
+                  onChange={(e) => {
+                    setPassphraseInput(e.target.value);
+                    directReceiverRef.current?.setPassphrase(e.target.value);
+                  }}
+                  placeholder="Enter shared passphrase for encrypted SE v1 frames"
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-teal-700 focus:bg-white"
+                />
+              </div>
+            </div>
+
+            {directStats && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 pt-1 text-[11px] font-mono">
+                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-slate-400">STRATA LINK</div>
+                  <div className="text-slate-900 font-semibold truncate">
+                    {directTelemetry
+                      ? `${directTelemetry.operationalMode} · ${directTelemetry.recommendedQuantizationBits}b`
+                      : 'awaiting telemetry'}
+                  </div>
+                </div>
+                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-slate-400">LOCAL SE v1</div>
+                  <div className="text-teal-800 font-semibold">
+                    {directStats.framesDecrypted} decrypted
+                  </div>
+                </div>
+                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-slate-400">VISUAL STATE</div>
+                  <div className="text-slate-900 font-semibold">
+                    {directStats.visualKeyframesDecoded} SL · {directStats.visualDeltasDecoded} SD
+                  </div>
+                </div>
+                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-slate-400">PLI / CURSOR</div>
+                  <div className="text-slate-900 font-semibold">
+                    {directStats.pliRequestsSent} PLI · {directStats.cursorFramesRecovered} sync
+                  </div>
+                </div>
+                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-slate-400">REPLAY / DROP</div>
+                  <div className="text-slate-900 font-semibold">
+                    {directStats.duplicatesRejected} dup · {directStats.malformedRejected} bad
+                  </div>
+                </div>
+                <div className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded">
+                  <div className="text-slate-400">AUTH FAILS</div>
+                  <div
+                    className={
+                      directStats.decryptFailures > 0
+                        ? 'text-rose-700 font-semibold'
+                        : 'text-slate-900 font-semibold'
+                    }
+                  >
+                    {directStats.decryptFailures} GCM fail
+                  </div>
+                </div>
+              </div>
             )}
+          </form>
+        ) : (
+          /* Legacy SemantLink Relay SSE Form (Preserved Unchanged) */
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void connectRelayReceiver();
+            }}
+            className="space-y-3"
+          >
+            {isNativeApp && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  SemantLink Relay Server URL (for two-device APK pairing)
+                </label>
+                <input
+                  type="url"
+                  value={relayInput}
+                  onChange={(e) => setRelayInput(e.target.value)}
+                  placeholder="https://your-semantlink.run.app or http://192.168.1.50:3000"
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-4">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Strata Session CID
+                </label>
+                <input
+                  type="text"
+                  value={cidInput}
+                  onChange={(e) => setCidInput(e.target.value)}
+                  placeholder={defaultCid || 'Auto-detect active CID'}
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-sky-700 focus:bg-white"
+                />
+              </div>
+
+              <div className="md:col-span-5">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  AES-256-GCM Shared Passphrase{' '}
+                  <span className="text-slate-400 font-normal">
+                    ({encryptionEnabled ? 'required if custom key set' : 'optional'})
+                  </span>
+                </label>
+                <input
+                  type="password"
+                  value={passphraseInput}
+                  onChange={(e) => setPassphraseInput(e.target.value)}
+                  placeholder="Leave blank for default session key, or enter custom passphrase"
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-teal-700 focus:bg-white"
+                />
+              </div>
+
+              <div className="md:col-span-3 flex items-center gap-2">
+                {connState === 'connected' || connState === 'reconnecting' ? (
+                  <button
+                    type="button"
+                    onClick={() => disconnectReceiver(true)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    {connState === 'reconnecting' ? 'Cancel Retry' : 'Disconnect'}
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={connState === 'connecting'}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-700 hover:bg-sky-800 disabled:opacity-50 rounded transition-colors"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    {connState === 'connecting' ? 'Connecting...' : 'Connect Relay Receiver'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </form>
+        )}
+
+        {statusNotice && (
+          <div className="flex items-start gap-2 p-3 text-xs text-teal-900 bg-teal-50 border border-teal-200 rounded">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-teal-700" />
+            <span>{statusNotice}</span>
           </div>
-          </div>
-        </form>
+        )}
 
         {errorMsg && (
           <div className="flex items-start gap-2 p-3 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded">
@@ -511,9 +1030,7 @@ export function LiveReceiverPanel({
         <section className="lg:col-span-8 bg-white border border-slate-200 rounded-md overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold text-slate-900">
-                Live Decoded Visual Feed
-              </h3>
+              <h3 className="text-sm font-semibold text-slate-900">Live Decoded Visual Feed</h3>
               {latestVisual && (
                 <span className="px-2 py-0.5 text-[11px] font-mono font-semibold bg-sky-100 text-sky-900 rounded">
                   {latestVisual.magic} #{latestVisual.streamSeq}
@@ -522,7 +1039,7 @@ export function LiveReceiverPanel({
               {latestVisual?.entry.encrypted && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold bg-teal-50 text-teal-800 border border-teal-200 rounded">
                   <Lock className="w-3 h-3" />
-                  AES-256-GCM
+                  SE v1 AES-256-GCM
                 </span>
               )}
             </div>
@@ -622,13 +1139,15 @@ export function LiveReceiverPanel({
                   <Radio className="w-7 h-7 text-slate-500 mb-3" />
                   <p className="text-sm font-medium text-white">
                     {connState === 'connected'
-                      ? 'Listening for incoming SL / SD visual frames...'
-                      : 'Connect to a Strata Session CID to start receiving'}
+                      ? 'Listening for incoming SL / SD / SE visual frames...'
+                      : transportMode === 'direct-strata'
+                        ? 'Enter Strata URL, CID, and Bearer token to connect directly'
+                        : 'Connect to a Strata Session CID to start receiving'}
                   </p>
                   <p className="text-xs text-slate-400 mt-1 max-w-md">
                     {connState === 'connected'
-                      ? 'Run an encode or start Continuous Live Camera Stream on the transmitter device — reconstructed scenes appear here instantly.'
-                      : 'Click Connect Live Receiver above, or open the copied receiver link on a second device.'}
+                      ? 'Frames pushed by Strata over /ws/strata are decrypted and reconstructed locally here on Device 2.'
+                      : 'Or click Local SE v1 Self-Test above to verify browser-side decryption and SVG reconstruction immediately.'}
                   </p>
                 </div>
               )}
@@ -682,8 +1201,8 @@ export function LiveReceiverPanel({
           <div className="divide-y divide-slate-100 max-h-[440px] overflow-y-auto">
             {audioFeed.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
-                No incoming SA voice frames yet. Transmit a voice dispatch from Audio Codec and it
-                will appear and speak automatically here.
+                No incoming SA voice frames yet. Decoded survival-audio frames arrive and speak
+                automatically here.
               </div>
             ) : (
               audioFeed.map((ev) => {
@@ -715,7 +1234,7 @@ export function LiveReceiverPanel({
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <span className="text-[11px] font-mono text-slate-500">
                         Voice {audio.voiceName} · {audio.speakingRateWpm} WPM
-                        {ev.entry.encrypted ? ' · AES-256' : ''}
+                        {ev.entry.encrypted ? ' · SE v1' : ''}
                       </span>
                       <button
                         type="button"
@@ -743,7 +1262,9 @@ export function LiveReceiverPanel({
             <h3 className="text-sm font-semibold text-slate-900">
               Live Receiver Wire Stream ({recentEvents.length} recent)
             </h3>
-            <span className="text-xs font-mono text-slate-500">CID {activeCid}</span>
+            <span className="text-xs font-mono text-slate-500">
+              CID {activeCid || cidInput || 'local'}
+            </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -775,7 +1296,7 @@ export function LiveReceiverPanel({
                     <td className="px-4 py-2 font-sans text-slate-700">
                       <span className="text-teal-700 font-medium">CRC-32 OK</span>
                       {ev.entry.encrypted && (
-                        <span className="text-teal-800 font-semibold"> · AES-256-GCM</span>
+                        <span className="text-teal-800 font-semibold"> · SE v1 AES-256-GCM</span>
                       )}
                       {ev.entry.fecRecovered && (
                         <span className="text-sky-700 font-medium"> · XOR-FEC</span>
