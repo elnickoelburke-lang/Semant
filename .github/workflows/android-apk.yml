@@ -7,12 +7,6 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
-    inputs:
-      run_emulator_smoke:
-        description: 'Run optional free-tier Android API 34 emulator smoke test (labels output as emulator, never physical-device)'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -30,15 +24,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+        run: npm install
 
       - name: Run zero-cost verification suite (JSON + Markdown reports)
         run: npm run verify:ci
@@ -55,11 +43,50 @@ jobs:
             verification-reports/semantlink-verification-report.json
             verification-reports/SEMANTLINK_VERIFICATION_SUMMARY.md
           retention-days: 30
+          if-no-files-found: warn
+
+  strata-live-contract:
+    name: Cross-Repository Strata ↔ SemantLink v1.1.0 Live Contract Test
+    runs-on: ubuntu-latest
+    needs: [verify-semantlink-suites]
+
+    steps:
+      - name: Checkout SemantLink repository
+        uses: actions/checkout@v4
+        with:
+          path: semantlink
+
+      - name: Checkout Strata repository at verified commit
+        uses: actions/checkout@v4
+        with:
+          repository: elnickoelburke-lang/Strata01
+          ref: 74be98e5b28328d6e88b164c3547c6640600fff6
+          path: strata
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Strata dependencies from its committed lockfile
+        working-directory: strata
+        run: bun install --frozen-lockfile
+
+      - name: Run Strata live HTTP, WebSocket, UDP and SemantLink golden-vector contract tests
+        working-directory: strata
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/strata-semantlink-contract.test.ts
 
   build-android-apk:
     name: Build SemantLink Device 2 Verification APK (Gradle)
     runs-on: ubuntu-latest
-    needs: [verify-semantlink-suites]
+    needs: [verify-semantlink-suites, strata-live-contract]
 
     steps:
       - name: Checkout repository
@@ -69,7 +96,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Set up Java 21 (for Android Gradle)
         uses: actions/setup-java@v4
@@ -89,14 +115,12 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # `tools` is a retired SDK package; platform-tools is the supported ADB package.
+          packages: platform-tools
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+        run: npm install
 
       - name: Build offline web bundle
         env:
@@ -105,7 +129,10 @@ jobs:
 
       - name: Generate and configure Capacitor Android project
         run: |
-          if [ ! -d android ]; then
+          # A placeholder android/ directory may exist in source control without a generated Capacitor project.
+          # Treat the Android manifest as the readiness marker, not the directory itself.
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            rm -rf android
             npx cap add android
           fi
           node scripts/configure-android.mjs
@@ -135,12 +162,11 @@ jobs:
           {
             echo "## Android Verification APK Build (automated-ci)"
             echo ""
-            echo "- **APK:** \`SemantLink-device2-verify-debug.apk\` (package \`com.semantlink.field\`)"
-            echo "- **Evidence Level:** \`automated-ci\` (compiled on GitHub Actions Ubuntu; physical hardware install still required)"
+            echo "- **APK:** `SemantLink-device2-verify-debug.apk` (package `com.semantlink.field`)"
+            echo "- **Evidence Level:** `automated-ci` (compiled on GitHub Actions Ubuntu; physical hardware install still required)"
             echo "- **SHA-256:**"
-            echo '```'
+            echo '---'
             cat release-apk/SHA256SUMS.txt
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SemantLink Android APK (Backward-Compatible Artifact)
@@ -168,10 +194,9 @@ jobs:
             release-apk/adb-verify-device.sh
 
   emulator-smoke-test:
-    name: Optional Android API 34 Emulator Smoke Test (emulator level only)
+    name: Android API 34 Emulator Smoke Test (emulator level only)
     runs-on: ubuntu-latest
     needs: [build-android-apk]
-    if: github.event_name == 'workflow_dispatch' && inputs.run_emulator_smoke == true
 
     steps:
       - name: Checkout repository
@@ -183,7 +208,7 @@ jobs:
           name: SemantLink-device2-verification-kit
           path: release-apk
 
-      - name: Enable KVM for hardware-accelerated free-tier emulator
+      - name: Enable KVM for hardware-accelerated emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -199,10 +224,7 @@ jobs:
           disable-animations: true
           script: |
             chmod +x scripts/adb-verify-device.sh
-            ./scripts/adb-verify-device.sh \
-              --install release-apk/SemantLink-device2-verify-debug.apk \
-              --out-dir emulator-reports \
-              --stability-sec 15
+            ./scripts/adb-verify-device.sh --install release-apk/SemantLink-device2-verify-debug.apk --out-dir emulator-reports --stability-sec 15
 
       - name: Upload Emulator Smoke Test Evidence (Strictly Labeled emulator)
         if: always()
@@ -211,3 +233,4 @@ jobs:
           name: semantlink-emulator-smoke-evidence
           path: emulator-reports/
           retention-days: 30
+          if-no-files-found: warn
