@@ -44,7 +44,7 @@ Every machine-readable JSON report and Markdown summary generated across **Seman
    - Exports secret-free JSON (`reportSchemaVersion: "1.0.0"`) and clipboard Markdown summaries (Bearer tokens, SE v1 passphrases, and URL query secrets are strictly excluded/redacted).
 
 ### B. Companion Strata01 Repository (Rust + Native Dual-Link Android APK)
-Strata01 lives in its own separate repository and owns the Rust Linux daemon (`native/rust-linux/`) and native Kotlin dual-link Android APK (`native/android/`, `io.strata.duallink`). It already has its own five-job workflow at `elnickoelburke-lang/Strata01/.github/workflows/main.yml`: web/contract verification, Rust/Linux build and tests, Android APK/JVM tests, Android emulator smoke test, and unified verification-report generation. Keep the repositories separate; SemantLink's cross-repository contract job checks compatibility against the explicitly pinned Strata commit.
+Strata01 lives in its own separate repository and owns the Rust Linux daemon (`native/rust-linux/`) and native Kotlin dual-link Android APK (`native/android/`, `io.strata.duallink`). It already has its own five-job workflow at `elnickoelburke-lang/Strata01/.github/workflows/main.yml`: web/contract verification, Rust/Linux build and tests, Android APK/JVM tests, Android emulator smoke test, and unified verification-report generation. Keep the repositories separate; SemantLink's cross-repository contract job checks compatibility against the explicitly pinned Strata commit. The current pin is `2a7a325b55e645f06feec7b256baa6a95d52e375`.
 
 ---
 
