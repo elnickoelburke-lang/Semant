@@ -560,8 +560,7 @@ export default function App() {
           </section>
         )}
         {activeTab !== 'home' && (
-        {/* Focused Editorial Context & Quantitative Telemetry Strip */}
-        <section className="space-y-5">
+                <section className="space-y-5">
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
             <div className="space-y-1.5 max-w-2xl">
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
@@ -845,53 +844,10 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-200 bg-white mt-10">
-        <div className="max-w-[1440px] mx-auto px-6 lg:px-8 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
-          <span>SemantLink · Semantic &amp; AI-Native Wireless Compression Workbench</span>
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => setActiveTab('visual')}
-              className="hover:text-slate-900"
-            >
-              Visual Codec
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('audio')}
-              className="hover:text-slate-900"
-            >
-              Audio Codec
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('strata')}
-              className="hover:text-slate-900"
-            >
-              Strata Link
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('receiver')}
-              className="hover:text-slate-900"
-            >
-              Live Receiver
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('spectrum')}
-              className="hover:text-slate-900"
-            >
-              Spectrum Lab
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('benchmarks')}
-              className="hover:text-slate-900"
-            >
-              Benchmarks
-            </button>
-          </div>
+      <footer className="mt-10 border-t border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-4 text-xs text-slate-500 sm:px-6">
+          <span>SemantLink · Communication</span>
+          <button type="button" onClick={() => setAdvancedOpen(true)} className="font-semibold text-teal-800 hover:text-teal-900">Advanced workspaces</button>
         </div>
       </footer>
       <PairingQrModal
