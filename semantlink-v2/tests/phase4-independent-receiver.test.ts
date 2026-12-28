@@ -1039,6 +1039,74 @@ async function testSuite5MultiSessionCidIsolationAndMalformedRejection(server: M
   rxB.disconnect();
 }
 
+
+async function testSuite6EncryptedFrameCanRetryAfterPassphraseIsSupplied(server: MockStrataPhase3aServer) {
+  const cid = 'ccddeeff00112233';
+  const token = 'tok-passphrase-retry-delta';
+  const passphrase = 'late-device2-passphrase-v1';
+  server.registerSession(cid, token);
+
+  let connected = false;
+  const decodedEvents: DirectDecodedFrameEvent[] = [];
+  const warnings: string[] = [];
+  const device2 = new StrataDirectReceiver(
+    {
+      strataUrl: server.baseUrl,
+      cid,
+      token,
+      streamId: 2,
+      autoReconnect: false,
+    },
+    {
+      onStateChange: (state) => {
+        if (state === 'connected') connected = true;
+      },
+      onDecodedFrame: (event) => decodedEvents.push(event),
+      onWarningOrError: (warning) => warnings.push(warning.code),
+    }
+  );
+
+  device2.connect();
+  await waitFor(() => connected, 2500, 'receiver connected before passphrase entry');
+
+  const encryptedSl = encryptWirePayload(
+    encodeVisualFrame(sampleScene(21, 0.41)).payloadBytes,
+    passphrase,
+    cid
+  );
+  const frame: StoredFrame = {
+    streamId: 2,
+    seq: 21,
+    magic: 'SE',
+    pathSlot: 0,
+    fecRecovered: false,
+    receivedAtMs: Date.now(),
+    payloadBase64: Buffer.from(encryptedSl).toString('base64'),
+    isKeyframe: true,
+  };
+
+  server.publishSemanticFrame(cid, frame);
+  await waitFor(() => warnings.includes('MISSING_PASSPHRASE'), 2500, 'missing passphrase warning');
+  assert.equal(decodedEvents.length, 0);
+  assert.equal(device2.getStats().decryptFailures, 1);
+
+  device2.setPassphrase(passphrase);
+  server.publishSemanticFrame(cid, frame);
+  await waitFor(() => decodedEvents.length === 1, 2500, 'same encrypted frame retried after passphrase');
+  await device2.flushQueue();
+
+  assert.equal(decodedEvents[0].broadcast.magic, 'SL');
+  assert.equal(decodedEvents[0].encrypted, true);
+  assert.equal(decodedEvents[0].sceneState?.streamSeq, 21);
+  assert.equal(device2.getStats().framesDecrypted, 1);
+  assert.equal(device2.getStats().duplicatesRejected, 0);
+
+  server.publishSemanticFrame(cid, frame);
+  await waitFor(() => device2.getStats().duplicatesRejected === 1, 2500, 'accepted frame replay rejected');
+  assert.equal(decodedEvents.length, 1);
+  device2.disconnect();
+}
+
 async function runPhase4VerificationSuite() {
   const server = new MockStrataPhase3aServer();
   await server.start();
@@ -1048,7 +1116,8 @@ async function runPhase4VerificationSuite() {
     await testSuite3MissingKeyframePliRecoveryAndRateLimiting(server);
     await testSuite4Device1DisconnectReconnectAndCursorRecovery(server);
     await testSuite5MultiSessionCidIsolationAndMalformedRejection(server);
-    console.log('ALL PHASE 4 INDEPENDENT DEVICE 2 RECEIVER TESTS PASSED (5 suites, 12 requirements)');
+    await testSuite6EncryptedFrameCanRetryAfterPassphraseIsSupplied(server);
+    console.log('ALL PHASE 4 INDEPENDENT DEVICE 2 RECEIVER TESTS PASSED (6 suites, including passphrase retry recovery)');
   } finally {
     await server.stop();
   }
