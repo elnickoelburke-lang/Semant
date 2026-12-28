@@ -279,12 +279,9 @@ export class StrataDirectReceiver {
       return;
     }
 
-    // 3. Anti-replay & deduplication (bounded FIFO)
-    const dedupKey = `${frame.streamId}:${frame.seq}:${frame.magic}:${rawBytes.byteLength}`;
-    if (!this.rememberFrameKey(dedupKey)) {
-      this.stats.duplicatesRejected += 1;
-      return;
-    }
+    // Do not consume the anti-replay key yet. Authentication/decryption or semantic
+    // decoding can fail transiently (for example, Device 2 has not received its
+    // passphrase). A retransmission must remain eligible after the condition is fixed.
 
     // 4. Local SE v1 authenticated AES-256-GCM decryption when payload is SE-wrapped
     let plaintext = rawBytes;
@@ -411,7 +408,16 @@ export class StrataDirectReceiver {
       };
     }
 
-    // 7. Update sequence tracking and emit decoded event
+    // 7. Commit anti-replay state only after the frame has been authenticated,
+    // decoded, and successfully applied. Failed decryptions and missing-base deltas
+    // remain retryable; successfully accepted frames are still deduplicated.
+    const dedupKey = `${frame.streamId}:${frame.seq}:${frame.magic}:${rawBytes.byteLength}`;
+    if (!this.rememberFrameKey(dedupKey)) {
+      this.stats.duplicatesRejected += 1;
+      return;
+    }
+
+    // 8. Update sequence tracking and emit decoded event
     this.stats.framesReceived += 1;
     if (source === 'cursor') {
       this.stats.cursorFramesRecovered += 1;
