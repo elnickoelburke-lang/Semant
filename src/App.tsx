@@ -35,7 +35,7 @@ import {
   type NativeRadioBondStatus,
 } from './lib/nativeBondBridge';
 
-type ActiveSection = 'visual' | 'audio' | 'strata' | 'receiver' | 'spectrum' | 'benchmarks';
+type ActiveSection = 'home' | 'visual' | 'audio' | 'strata' | 'receiver' | 'spectrum' | 'benchmarks';
 
 const STORAGE_KEY = 'semantlink_benchmarks_v1';
 
@@ -56,7 +56,7 @@ function readInitialReceiverDeepLink(): { openReceiver: boolean; cid: string; re
 export default function App() {
   const [initialDeepLink] = useState(readInitialReceiverDeepLink);
   const [activeTab, setActiveTab] = useState<ActiveSection>(() =>
-    initialDeepLink.openReceiver ? 'receiver' : 'visual'
+    initialDeepLink.openReceiver ? 'receiver' : 'home'
   );
   const [engineMode, setEngineMode] = useState<CodecEngineMode>('offline-edge');
   const [triggerNonce, setTriggerNonce] = useState<number>(0);
@@ -481,6 +481,7 @@ export default function App() {
   };
 
   const navItems: { id: ActiveSection; label: string }[] = [
+    { id: 'home', label: 'Home' },
     { id: 'visual', label: 'Visual Codec' },
     { id: 'audio', label: 'Audio Codec' },
     { id: 'strata', label: 'Strata Link' },
@@ -740,6 +741,34 @@ export default function App() {
             </div>
           </div>
         </section>
+
+        {/* Simple user-facing home; technical workspaces remain available below. */}
+        {activeTab === 'home' && (
+          <section className="space-y-6">
+            <div className="max-w-3xl space-y-2">
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-700">SemantLink · Information exchange</p>
+              <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900">Send meaning. Simply.</h1>
+              <p className="text-sm leading-relaxed text-slate-600">Choose what you want to send or receive. SemantLink handles encoding and, when an eligible Strata connection is available, can transmit automatically.</p>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-7 space-y-5 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div><p className="text-xs text-slate-500">Connection</p><p className="mt-1 text-2xl font-semibold text-slate-900">{strataStatus?.connected ? 'Strata connected' : 'No active Strata link'}</p><p className="mt-1 text-sm text-slate-500">{strataStatus?.connected ? `${strataStatus.activePathCount} active transport path(s) · automatic transmission ${autoTransmitStrata ? 'on' : 'off'}` : 'You can still use offline encoding on this device.'}</p></div>
+                <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${strataStatus?.connected ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>{strataStatus?.connected ? '● Connected' : '● Offline-ready'}</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <button type="button" onClick={() => { setEngineMode('offline-edge'); setActiveTab('visual'); }} className="rounded-xl border border-slate-200 p-5 text-left hover:border-sky-500 hover:bg-sky-50/40"><span className="text-2xl">▧</span><p className="mt-3 font-semibold text-slate-900">Send visual</p><p className="mt-1 text-sm text-slate-500">Encode an image or live camera feed.</p></button>
+                <button type="button" onClick={() => { setEngineMode('offline-edge'); setActiveTab('audio'); }} className="rounded-xl border border-slate-200 p-5 text-left hover:border-sky-500 hover:bg-sky-50/40"><span className="text-2xl">♫</span><p className="mt-3 font-semibold text-slate-900">Send audio</p><p className="mt-1 text-sm text-slate-500">Prepare and transmit a voice message.</p></button>
+                <button type="button" onClick={() => setActiveTab('receiver')} className="rounded-xl border border-slate-200 p-5 text-left hover:border-sky-500 hover:bg-sky-50/40"><span className="text-2xl">⌁</span><p className="mt-3 font-semibold text-slate-900">Receive on a device</p><p className="mt-1 text-sm text-slate-500">Open the receiver or pair with a QR code.</p></button>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4">
+                <button type="button" onClick={() => void handleOneTapGoLive()} className={`rounded-xl px-5 py-3 text-sm font-semibold text-white ${isFieldLive ? 'bg-rose-600 hover:bg-rose-700' : 'bg-sky-700 hover:bg-sky-800'}`}>{isFieldLive ? 'Stop live broadcast' : 'Start live broadcast'}</button>
+                <button type="button" onClick={() => setQrModalOpen(true)} disabled={!strataStatus?.cid} className="rounded-xl border border-slate-200 px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40">Pair device</button>
+                <button type="button" onClick={() => setActiveTab('strata')} className="rounded-xl border border-slate-200 px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50">Connection settings</button>
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">Automatic mode uses offline encoding by default. Transmission only occurs when a real Strata connection and active path are confirmed.</div>
+          </section>
+        )}
 
         {/* Active Workspace Module */}
         {activeTab === 'visual' && (
