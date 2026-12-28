@@ -35,7 +35,7 @@ import {
   type NativeRadioBondStatus,
 } from './lib/nativeBondBridge';
 
-type ActiveSection = 'home' | 'visual' | 'audio' | 'strata' | 'receiver' | 'spectrum' | 'benchmarks';
+type ActiveSection = 'home' | 'visual' | 'audio' | 'strata' | 'receiver' | 'spectrum' | 'benchmarks' | 'test';
 
 const STORAGE_KEY = 'semantlink_benchmarks_v1';
 
@@ -68,6 +68,8 @@ export default function App() {
     liveKbps: number;
   }>({ framesSent: 0, liveKbps: 0 });
   const [qrModalOpen, setQrModalOpen] = useState<boolean>(false);
+  const [physicalTestResult, setPhysicalTestResult] = useState<StrataSelfTestResult | null>(null);
+  const [physicalTestRunning, setPhysicalTestRunning] = useState<boolean>(false);
 
   const [rfConfig, setRfConfig] = useState<RFChannelConfig>({
     bandwidthKbps: 128,
@@ -470,6 +472,20 @@ export default function App() {
     }, 60);
   }, [isFieldLive, strataStatus?.connected, isNativeApp, relayBaseUrl, handleStrataConnect]);
 
+  const handleRunPhysicalTest = useCallback(async () => {
+    if (physicalTestRunning || strataBusy) return;
+    setPhysicalTestRunning(true);
+    setPhysicalTestResult(null);
+    try {
+      await refreshStrataStatus();
+      const result = await handleRunStrataSelfTest();
+      setPhysicalTestResult(result);
+      await refreshStrataStatus();
+    } finally {
+      setPhysicalTestRunning(false);
+    }
+  }, [physicalTestRunning, strataBusy, refreshStrataStatus, handleRunStrataSelfTest]);
+
   const handlePrimaryAction = () => {
     if (activeTab === 'strata') {
       void handleRunStrataSelfTest();
@@ -488,6 +504,7 @@ export default function App() {
     { id: 'receiver', label: 'Live Receiver' },
     { id: 'spectrum', label: 'Spectrum Lab' },
     { id: 'benchmarks', label: 'Benchmarks' },
+    { id: 'test', label: 'Physical Test' },
   ];
 
   const latestStrataFrame = strataStatus?.recentFrames?.[0];
@@ -841,6 +858,35 @@ export default function App() {
 
         {activeTab === 'spectrum' && (
           <SpectrumLab rfConfig={rfConfig} onChangeRf={handleChangeRf} />
+        )}
+
+        {activeTab === 'test' && (
+          <section className="space-y-6">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-700">Temporary verification workspace</p>
+              <h1 className="mt-2 text-3xl font-bold text-slate-900">SemantLink physical test centre</h1>
+              <p className="mt-2 max-w-3xl text-sm text-slate-600">Run the Strata bridge end-to-end self-test, check native radio visibility and confirm real receiver delivery. The automated test cannot by itself prove two-device radio performance.</p>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div><p className="font-semibold text-slate-900">One-click connection test</p><p className="mt-1 text-xs text-slate-500">Refresh status → run Strata bridge self-test → refresh final status.</p></div>
+                <button type="button" disabled={physicalTestRunning || strataBusy} onClick={() => void handleRunPhysicalTest()} className="rounded-xl bg-sky-700 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50">{physicalTestRunning ? 'Running test…' : 'Run connection test'}</button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-xl bg-slate-50 p-4"><p className="text-xs text-slate-500">Strata link</p><p className="mt-1 font-semibold text-slate-900">{strataStatus?.connected ? 'Connected' : 'Not connected'}</p></div>
+                <div className="rounded-xl bg-slate-50 p-4"><p className="text-xs text-slate-500">Active paths</p><p className="mt-1 font-semibold text-slate-900">{strataStatus?.activePathCount ?? 0}/3</p></div>
+                <div className="rounded-xl bg-slate-50 p-4"><p className="text-xs text-slate-500">Native radios</p><p className="mt-1 font-semibold text-slate-900">{nativeRadioStatus.available ? `${nativeRadioStatus.activeRadioCount} available · Wi-Fi ${nativeRadioStatus.wifiAvailable ? 'on' : 'off'} · cellular ${nativeRadioStatus.cellularAvailable ? 'on' : 'off'}` : 'Native radio bridge unavailable'}</p></div>
+              </div>
+              {physicalTestResult && <div className={`rounded-xl border p-4 ${physicalTestResult.passed ? 'border-emerald-200 bg-emerald-50' : 'border-rose-200 bg-rose-50'}`}><p className="font-semibold">{physicalTestResult.passed ? 'Self-test passed' : 'Self-test reported a failure'}</p><p className="mt-1 text-xs">{physicalTestResult.message || 'See detailed connection status and logs.'}</p></div>}
+              {strataError && <p className="rounded-lg bg-rose-50 p-3 text-xs text-rose-800">{strataError}</p>}
+            </div>
+            <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 space-y-3">
+              <h2 className="font-semibold text-amber-950">Physical receiver checks</h2>
+              <p className="text-xs text-amber-800">Use Device 1 to send and Device 2 to receive. Tick only after confirming the actual device behaviour.</p>
+              {['Device 2 opens the receiver using its pairing link or QR code','A real SL visual frame is received and validated','A real SA audio frame is received and validated','Receiver acknowledges delivery and the sender reports the same outcome','Interrupt Wi-Fi and confirm the actual remaining transport path behaviour','Restore connectivity and confirm the session recovers without stale success state'].map((item) => <label key={item} className="flex items-start gap-3 text-sm text-amber-950"><input type="checkbox" className="mt-1 accent-sky-700" /><span>{item}</span></label>)}
+            </div>
+            <div className="rounded-xl border border-slate-200 p-4 text-xs text-slate-500">The test centre does not claim hardware success from emulator, simulated or server-only results. Capture device model, Android version, timestamps and logs for each physical run.</div>
+          </section>
         )}
 
         {activeTab === 'benchmarks' && (
