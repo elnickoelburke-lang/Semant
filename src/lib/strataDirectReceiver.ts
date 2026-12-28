@@ -233,6 +233,10 @@ export class StrataDirectReceiver {
       });
   }
 
+  private hasFrameKey(key: string): boolean {
+    return this.seenKeys.has(key);
+  }
+
   private rememberFrameKey(key: string): boolean {
     if (this.seenKeys.has(key)) {
       return false;
@@ -279,9 +283,14 @@ export class StrataDirectReceiver {
       return;
     }
 
-    // Do not consume the anti-replay key yet. Authentication/decryption or semantic
-    // decoding can fail transiently (for example, Device 2 has not received its
-    // passphrase). A retransmission must remain eligible after the condition is fixed.
+    // Reject already-accepted frames before decryption or state mutation, but do
+    // not reserve a new key until processing succeeds. This keeps failed frames
+    // retryable without allowing duplicate deltas to be applied twice.
+    const dedupKey = `${frame.streamId}:${frame.seq}:${frame.magic}:${rawBytes.byteLength}`;
+    if (this.hasFrameKey(dedupKey)) {
+      this.stats.duplicatesRejected += 1;
+      return;
+    }
 
     // 4. Local SE v1 authenticated AES-256-GCM decryption when payload is SE-wrapped
     let plaintext = rawBytes;
@@ -411,11 +420,7 @@ export class StrataDirectReceiver {
     // 7. Commit anti-replay state only after the frame has been authenticated,
     // decoded, and successfully applied. Failed decryptions and missing-base deltas
     // remain retryable; successfully accepted frames are still deduplicated.
-    const dedupKey = `${frame.streamId}:${frame.seq}:${frame.magic}:${rawBytes.byteLength}`;
-    if (!this.rememberFrameKey(dedupKey)) {
-      this.stats.duplicatesRejected += 1;
-      return;
-    }
+    this.rememberFrameKey(dedupKey);
 
     // 8. Update sequence tracking and emit decoded event
     this.stats.framesReceived += 1;
