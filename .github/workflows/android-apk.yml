@@ -7,12 +7,6 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
-    inputs:
-      run_emulator_smoke:
-        description: 'Run optional free-tier Android API 34 emulator smoke test (labels output as emulator, never physical-device)'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -30,15 +24,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          package-manager-cache: false
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+        run: npm install
 
       - name: Run zero-cost verification suite (JSON + Markdown reports)
         run: npm run verify:ci
@@ -55,6 +43,7 @@ jobs:
             verification-reports/semantlink-verification-report.json
             verification-reports/SEMANTLINK_VERIFICATION_SUMMARY.md
           retention-days: 30
+          if-no-files-found: warn
 
   build-android-apk:
     name: Build SemantLink Device 2 Verification APK (Gradle)
@@ -69,7 +58,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          package-manager-cache: false
 
       - name: Set up Java 21 (for Android Gradle)
         uses: actions/setup-java@v4
@@ -91,12 +79,7 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+        run: npm install
 
       - name: Build offline web bundle
         env:
@@ -135,12 +118,11 @@ jobs:
           {
             echo "## Android Verification APK Build (automated-ci)"
             echo ""
-            echo "- **APK:** \`SemantLink-device2-verify-debug.apk\` (package \`com.semantlink.field\`)"
-            echo "- **Evidence Level:** \`automated-ci\` (compiled on GitHub Actions Ubuntu; physical hardware install still required)"
+            echo "- **APK:** `SemantLink-device2-verify-debug.apk` (package `com.semantlink.field`)"
+            echo "- **Evidence Level:** `automated-ci` (compiled on GitHub Actions Ubuntu; physical hardware install still required)"
             echo "- **SHA-256:**"
-            echo '```'
+            echo '---'
             cat release-apk/SHA256SUMS.txt
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SemantLink Android APK (Backward-Compatible Artifact)
@@ -168,10 +150,9 @@ jobs:
             release-apk/adb-verify-device.sh
 
   emulator-smoke-test:
-    name: Optional Android API 34 Emulator Smoke Test (emulator level only)
+    name: Android API 34 Emulator Smoke Test (emulator level only)
     runs-on: ubuntu-latest
     needs: [build-android-apk]
-    if: github.event_name == 'workflow_dispatch' && inputs.run_emulator_smoke == true
 
     steps:
       - name: Checkout repository
@@ -183,7 +164,7 @@ jobs:
           name: SemantLink-device2-verification-kit
           path: release-apk
 
-      - name: Enable KVM for hardware-accelerated free-tier emulator
+      - name: Enable KVM for hardware-accelerated emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -211,3 +192,4 @@ jobs:
           name: semantlink-emulator-smoke-evidence
           path: emulator-reports/
           retention-days: 30
+          if-no-files-found: warn
