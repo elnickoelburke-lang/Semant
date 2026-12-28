@@ -31,6 +31,7 @@ Every machine-readable JSON report and Markdown summary generated across **Seman
    - `verify-semantlink-suites`: runs `npm run verify:ci`, checks `bash -n scripts/adb-verify-device.sh`, posts Markdown summary to GitHub Step Summary, and uploads JSON + Markdown artifacts (`retention-days: 30`).
    - `build-android-apk`: compiles the dedicated Capacitor physical-device verification APK (`SemantLink-device2-verify-debug.apk` with `StrataBondPlugin.java`), uses Gradle dependency caching to stay fast within free-tier minutes, computes `SHA256SUMS.txt`, and packages the complete `SemantLink-device2-verification-kit` artifact.
    - `emulator-smoke-test`: runs after every successful APK build (push, pull request, tag, or manual dispatch), boots an Android API 34 KVM emulator on free `ubuntu-latest`, installs the APK, runs `scripts/adb-verify-device.sh`, and uploads evidence strictly tagged `emulator`. This is automated emulator evidence, never physical-device proof.
+    - `publish-release`: runs only for version tags and is the only job with `contents: write`; the APK build and test jobs retain read-only repository permissions.
 3. **Automated ADB Diagnostics & Evidence Collector (`scripts/adb-verify-device.sh`)**
    - Auto-detects emulator vs physical handset (`ro.kernel.qemu`, `ro.hardware`, `ro.build.fingerprint`, serial).
    - Optionally installs the verification APK and records its SHA-256 checksum.
@@ -43,7 +44,7 @@ Every machine-readable JSON report and Markdown summary generated across **Seman
    - Exports secret-free JSON (`reportSchemaVersion: "1.0.0"`) and clipboard Markdown summaries (Bearer tokens, SE v1 passphrases, and URL query secrets are strictly excluded/redacted).
 
 ### B. Companion Strata01 Repository (Rust + Native Dual-Link Android APK)
-Strata01 lives in its own separate repository and owns the Rust Linux daemon (`native/rust-linux/`) and native Kotlin dual-link Android APK (`native/android/`, `io.strata.duallink`). It already has its own five-job workflow at `elnickoelburke-lang/Strata01/.github/workflows/main.yml`: web/contract verification, Rust/Linux build and tests, Android APK/JVM tests, Android emulator smoke test, and unified verification-report generation. Keep the repositories separate; SemantLink's cross-repository contract job checks compatibility against the explicitly pinned Strata commit.
+Strata01 lives in its own separate repository and owns the Rust Linux daemon (`native/rust-linux/`) and native Kotlin dual-link Android APK (`native/android/`, `io.strata.duallink`). It already has its own five-job workflow at `elnickoelburke-lang/Strata01/.github/workflows/main.yml`: web/contract verification, Rust/Linux build and tests, Android APK/JVM tests, Android emulator smoke test, and unified verification-report generation. Keep the repositories separate; SemantLink's cross-repository contract job checks compatibility against the explicitly pinned Strata commit. The current pin is `2a7a325b55e645f06feec7b256baa6a95d52e375`.
 
 ---
 
