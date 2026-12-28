@@ -77,6 +77,9 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # `tools` is a retired SDK package; platform-tools is the supported ADB package.
+          packages: platform-tools
 
       - name: Install dependencies
         run: npm install
