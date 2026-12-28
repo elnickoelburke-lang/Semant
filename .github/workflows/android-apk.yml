@@ -224,10 +224,7 @@ jobs:
           disable-animations: true
           script: |
             chmod +x scripts/adb-verify-device.sh
-            ./scripts/adb-verify-device.sh \
-              --install release-apk/SemantLink-device2-verify-debug.apk \
-              --out-dir emulator-reports \
-              --stability-sec 15
+            ./scripts/adb-verify-device.sh --install release-apk/SemantLink-device2-verify-debug.apk --out-dir emulator-reports --stability-sec 15
 
       - name: Upload Emulator Smoke Test Evidence (Strictly Labeled emulator)
         if: always()
