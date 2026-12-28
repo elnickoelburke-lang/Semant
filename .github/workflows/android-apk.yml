@@ -45,10 +45,48 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+  strata-live-contract:
+    name: Cross-Repository Strata ↔ SemantLink v1.1.0 Live Contract Test
+    runs-on: ubuntu-latest
+    needs: [verify-semantlink-suites]
+
+    steps:
+      - name: Checkout SemantLink repository
+        uses: actions/checkout@v4
+        with:
+          path: semantlink
+
+      - name: Checkout Strata repository at verified commit
+        uses: actions/checkout@v4
+        with:
+          repository: elnickoelburke-lang/Strata01
+          ref: 74be98e5b28328d6e88b164c3547c6640600fff6
+          path: strata
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Strata dependencies from its committed lockfile
+        working-directory: strata
+        run: bun install --frozen-lockfile
+
+      - name: Run Strata live HTTP, WebSocket, UDP and SemantLink golden-vector contract tests
+        working-directory: strata
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/strata-semantlink-contract.test.ts
+
   build-android-apk:
     name: Build SemantLink Device 2 Verification APK (Gradle)
     runs-on: ubuntu-latest
-    needs: [verify-semantlink-suites]
+    needs: [verify-semantlink-suites, strata-live-contract]
 
     steps:
       - name: Checkout repository
