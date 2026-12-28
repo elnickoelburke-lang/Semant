@@ -78,8 +78,8 @@ public class StrataBondPlugin extends Plugin {
                 cellularCallback = cb;
             }
             connectivityManager.requestNetwork(req, cb);
-        } catch (SecurityException | RuntimeException ignored) {
-            // Gracefully handle devices without cellular radio or missing permission
+        } catch (RuntimeException ignored) {
+            // Gracefully handle devices without cellular radio or missing permission.
         }
     }
 
