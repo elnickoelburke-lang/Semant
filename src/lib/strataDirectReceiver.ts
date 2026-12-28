@@ -233,6 +233,10 @@ export class StrataDirectReceiver {
       });
   }
 
+  private hasFrameKey(key: string): boolean {
+    return this.seenKeys.has(key);
+  }
+
   private rememberFrameKey(key: string): boolean {
     if (this.seenKeys.has(key)) {
       return false;
@@ -279,9 +283,11 @@ export class StrataDirectReceiver {
       return;
     }
 
-    // 3. Anti-replay & deduplication (bounded FIFO)
+    // Reject already-accepted frames before decryption or state mutation, but do
+    // not reserve a new key until processing succeeds. This keeps failed frames
+    // retryable without allowing duplicate deltas to be applied twice.
     const dedupKey = `${frame.streamId}:${frame.seq}:${frame.magic}:${rawBytes.byteLength}`;
-    if (!this.rememberFrameKey(dedupKey)) {
+    if (this.hasFrameKey(dedupKey)) {
       this.stats.duplicatesRejected += 1;
       return;
     }
@@ -411,7 +417,12 @@ export class StrataDirectReceiver {
       };
     }
 
-    // 7. Update sequence tracking and emit decoded event
+    // 7. Commit anti-replay state only after the frame has been authenticated,
+    // decoded, and successfully applied. Failed decryptions and missing-base deltas
+    // remain retryable; successfully accepted frames are still deduplicated.
+    this.rememberFrameKey(dedupKey);
+
+    // 8. Update sequence tracking and emit decoded event
     this.stats.framesReceived += 1;
     if (source === 'cursor') {
       this.stats.cursorFramesRecovered += 1;
