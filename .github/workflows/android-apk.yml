@@ -129,7 +129,10 @@ jobs:
 
       - name: Generate and configure Capacitor Android project
         run: |
-          if [ ! -d android ]; then
+          # A placeholder android/ directory may exist in source control without a generated Capacitor project.
+          # Treat the Android manifest as the readiness marker, not the directory itself.
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            rm -rf android
             npx cap add android
           fi
           node scripts/configure-android.mjs
